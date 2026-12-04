@@ -134,6 +134,12 @@ DETECTION_IMAGE_SIZE = 768
 # 每帧最多保留几个目标(按置信度取前 N)。想看四块板同时出框设 4(略慢)
 DETECTION_MAX_TARGETS = 3
 
+# 模型文件(与本文件同目录)。Jetson 上换成 TensorRT 引擎会快 2~3 倍:
+#   改成 "best_fp16.engine" 即可, 其它代码不用动。
+# 注意: .engine 与本机 GPU 架构绑定, 必须在目标机器上编译, 不能直接从台式机拷过去;
+# 重建方法见 deploy/README.md
+DETECTION_MODEL = "best.pt"
+
 
 #──────────────── ③ 角点细化: 决定 PnP 的输入精度(米级误差来源) ──────────────
 # ROI 按检测框尺寸自适应外扩: 距离远时框小, 固定像素会把整幅画面都包进来
@@ -1605,8 +1611,9 @@ class ArmorVision:
     def __init__(self, model_path=None, armor_radius=DEFAULT_ARMOR_RADIUS,
                  use_filter=True):
         # 置信度/输入尺寸/每帧上限都从顶部"调参总入口 ② 检测"取, 改那一处即可
+        # 模型默认用 DETECTION_MODEL(可以是 .pt / .onnx / .engine)
         self.detector = armorDetector(
-            model_path=model_path,
+            model_path=model_path if model_path is not None else DETECTION_MODEL,
             confidence_threshold=DETECTION_CONFIDENCE,
             image_size=DETECTION_IMAGE_SIZE,
             max_targets=DETECTION_MAX_TARGETS,

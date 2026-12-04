@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 # Python 3.13
+import re
 import sys
 from pathlib import Path
 
@@ -58,15 +59,22 @@ class armorDetector:
         from ultralytics import YOLO
 
         weights = Path(model_path) if model_path is not None else MODEL_PATH
+        # 只给文件名时相对本文件目录解析, 保证从任何工作目录启动都能找到
+        if not weights.is_absolute():
+            weights = Path(__file__).resolve().parent / weights
         if not weights.is_file():
             raise FileNotFoundError(
                 f"找不到模型文件: {weights}\n"
-                f"请把 best.pt 放到 {weights.parent} 目录下, 或用 model_path 参数指定"
+                f"请把模型放到 {weights.parent} 目录下, 或用 model_path 参数指定"
             )
 
-        self.model = YOLO(str(weights))
-        # 把 BatchNorm 折进卷积, 减少推理算子数量
-        self.model.fuse()
+        # 必须显式指定 task: 否则加载 .engine/.onnx 时会被猜成 detect,
+        # 输出按检测解码, 表现是"引擎跑得动但一个目标都检不出来"
+        self.model = YOLO(str(weights), task="pose")
+        # fuse 只对 PyTorch 权重有效; 引擎和 onnx 已经是优化过的图, 跳过
+        if weights.suffix.lower() == ".pt":
+            # 把 BatchNorm 折进卷积, 减少推理算子数量
+            self.model.fuse()
         self.confidence_threshold = confidence_threshold
         self.image_size = image_size
         self.max_targets = max_targets
@@ -77,7 +85,19 @@ class armorDetector:
             (self.image_size, self.image_size, 3),
             dtype=np.uint8,
         )
-        self.detect(dummy_frame)
+        try:
+            self.detect(dummy_frame)
+        except AssertionError as exc:
+            # TensorRT 引擎是定尺寸的: 编译时用 768, 运行时就必须给 768
+            numbers = re.findall(r"\b(\d{3,4})\b", str(exc))
+            engine_size = numbers[-1] if len(numbers) >= 2 else "?"
+            raise RuntimeError(
+                "模型输入尺寸和 DETECTION_IMAGE_SIZE 不一致。\n"
+                "  DETECTION_IMAGE_SIZE = %d, 但引擎编译时用的是 %s。\n"
+                "  改 main.py 顶部的 DETECTION_IMAGE_SIZE 为 %s, "
+                "或用 deploy/export_engine.py --imgsz %d 重新编译。"
+                % (self.image_size, engine_size, engine_size, self.image_size)
+            ) from exc
 
     @staticmethod
     def order_corners(points: np.ndarray) -> np.ndarray:

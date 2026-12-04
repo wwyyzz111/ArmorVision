@@ -1,0 +1,8 @@
+# INT8 校准数据(就是相机实拍画面, 30~100 张足够)
+# 把这个 yaml 和图片放在同一目录, 整个 samples 文件夹拷到目标机器上即可
+path: .
+train: .
+val: .
+kpt_shape: [4, 2]
+names:
+  0: Number
