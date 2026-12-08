@@ -18,6 +18,18 @@ Hikcamera 类调用海康相机取流
 """
 
 
+#————————————————————————————————— 时间戳时钟 —————————————————————————————————
+# 取帧时间戳必须用 perf_counter, 不能用 monotonic:
+#   Windows 上 Python 3.9 的 time.monotonic() 分辨率是 15.6 ms(实测最小步进 16000 us),
+#   而 time.perf_counter() 是 1 us. 用 monotonic 会给每帧时间戳带来 ±7.8 ms 量化误差:
+#     1) EKF 的 dt 被量化成 31.2 / 46.8 ms 两档, 速度与角速度估计跟着抖;
+#     2) 和 IMU(1 kHz, 微秒级板载时间戳)做时间对齐时, 这一项就是误差天花板,
+#        300°/s 下 7.8 ms = 2.3° 的方位误差, 比 AIM_TRUST_DEG(3.0) 还大一截.
+# 换时钟只影响"时间戳这个数", 所有使用方都只做减法, 不依赖绝对零点.
+TIMESTAMP_CLOCK = time.perf_counter
+#——————————————————————————————————————————————————————————————————————————————
+
+
 #————————————————————————————————————————— SDK 路径 —————————————————————————————————————————
 # 一般不用改这里: 会自动在常见位置和所有盘符下找 MVS 的 Python SDK。
 # 自动查找失败时, 把下面的 MVS_ROOT_OVERRIDE 改成你的安装目录
@@ -262,8 +274,8 @@ class HikCamera:
             if ret != 0:
                 return None, None
 
-            # 使用主机成功取到完整帧的时刻作为时间戳
-            timestamp = time.monotonic()
+            # 使用主机成功取到完整帧的时刻作为时间戳(见文件顶部的 TIMESTAMP_CLOCK 说明)
+            timestamp = TIMESTAMP_CLOCK()
 
             width = self.frame_info.nWidth
             height = self.frame_info.nHeight
