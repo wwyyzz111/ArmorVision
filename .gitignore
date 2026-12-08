@@ -11,6 +11,17 @@ env/
 # 备份目录
 _backup_回退前_1203/
 
+# 备份文件(改标定/改配置前的临时副本, 不应进仓库)
+*.bak
+*.bak_*
+*.orig
+*~
+
+# 标定采集图: 每次标定都会重新采, 而且几千张 PNG 体积很大
+# (src/Camera/capture/ 下已入库的旧图仍然保留, 这一条只挡新产生的)
+prev_*/
+calibrate_save/
+
 # IDE
 .idea/
 .vscode/
