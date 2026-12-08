@@ -217,26 +217,83 @@ DEFAULT_ARMOR_RADIUS = 0.30
 ARMOR_PITCH_DEG = 15.0
 ARMOR_PITCH_RAD = math.radians(ARMOR_PITCH_DEG)
 
-# 相机内参(像素) —— 重新标定过的才动, 改分辨率必须重标
-CAMERA_MATRIX = np.array(
+# 相机内参(像素). 优先读 src/Camera 的标定 json(calibrate.py 产出), 读不到才用下面的副本.
+# 为什么这样改: 原来这里是手抄的, json 更新了主程序也不会变, 两边悄悄不一致.
+#
+# 下面这份副本 = 2026-12-08 20:55 标定的结果(MV-CS016-10UC + 6mm 镜头, 22 视图,
+# RMS 0.104 px, 已用 1 m 直尺独立验证 f 到 0.3%),
+# **只是为了 json 丢失时程序还能启动**, 不是权威值. 权威值永远在 json 里.
+_FALLBACK_CAMERA_MATRIX = np.array(
     [
-        [3135.963909, 0.0, 810.475384],
-        [0.0, 3137.595933, 563.157472],
+        [1821.404415, 0.0, 711.703898],
+        [0.0, 1819.110894, 589.697071],
         [0.0, 0.0, 1.0],
     ],
     dtype=np.float64,
 )
 # 相机畸变系数
-DISTORTION_COEFFS = np.array(
+_FALLBACK_DISTORTION_COEFFS = np.array(
     [
-        -0.363716,   # k1
-        -0.379271,   # k2
-        0.000605,    # p1
-        -0.003706,   # p2
-        0.0,         # k3
+        -0.058909,   # k1
+        +0.221936,   # k2
+        +0.004817,   # p1
+        +0.000738,   # p2
+        -0.531883,   # k3
     ],
     dtype=np.float64,
 )
+
+
+def _load_intrinsics():
+    """
+    读 src/Camera/distortionCoeffs_cameraMatrix_config.json
+
+    返回 (K, D, 来源说明). 读不到/读坏了就退回兜底值, 并说明原因.
+    顺带校验: json 里记的分辨率必须和 IMAGE_WIDTH/IMAGE_HEIGHT 一致,
+    不一致的内参用起来会让所有距离系统性偏 —— 这种情况大声报出来.
+    """
+    import json
+    import pathlib
+
+    path = (pathlib.Path(__file__).resolve().parent
+            / "src" / "Camera" / "distortionCoeffs_cameraMatrix_config.json")
+
+    def _fallback(why):
+        # 副本可能已经过期(换了相机/重标过), 所以要明确提示, 但不能让它挡住启动
+        print("[内参] !!! 退回内置副本 (f=%.1f): %s"
+              % (_FALLBACK_CAMERA_MATRIX[0, 0], why))
+        print("[内参] !!! 内置副本可能已过期 —— 换过相机/重标过就会偏, "
+              "请跑 src/Camera/calibrate.py 重新标定")
+        return (_FALLBACK_CAMERA_MATRIX, _FALLBACK_DISTORTION_COEFFS,
+                "内置副本(%s)" % why)
+
+    if not path.is_file():
+        return _fallback("没找到 %s" % path.name)
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        K = np.asarray(cfg["camera_matrix"], dtype=np.float64)
+        D = np.asarray(cfg["distortion_coeffs"], dtype=np.float64)
+        if K.shape != (3, 3) or D.size < 4:
+            raise ValueError("矩阵尺寸不对")
+    except Exception as exc:
+        return _fallback("读 json 失败: %s" % exc)
+
+    size = cfg.get("image_size")
+    if size and list(size) != [IMAGE_WIDTH, IMAGE_HEIGHT]:
+        print("[内参] 警告: json 是在 %s 下标定的, 而当前跑的是 %dx%d —— "
+              "所有距离都会系统性偏, 请重标或改分辨率"
+              % (list(size), IMAGE_WIDTH, IMAGE_HEIGHT))
+    rms = cfg.get("rms_px")
+    src = "json(%s" % path.name
+    if rms is not None:
+        src += ", RMS %.3f px" % float(rms)
+    if size:
+        src += ", %dx%d" % (size[0], size[1])
+    return K, D, src + ")"
+
+
+CAMERA_MATRIX, DISTORTION_COEFFS, INTRINSICS_SOURCE = _load_intrinsics()
 
 # 内参的逆, DLT 求解平移时要用
 INVERSE_CAMERA_MATRIX = np.linalg.inv(CAMERA_MATRIX)
