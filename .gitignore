@@ -31,3 +31,7 @@ calibrate_save/
 # 绯荤粺鏂囦欢
 .DS_Store
 Thumbs.db
+
+# 标定采集图(一次性产物, 每次标定都会重采)
+src/Camera/capture/
+
