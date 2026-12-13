@@ -68,6 +68,14 @@ import numpy as np
 
 from armorDetect import armorDetector
 
+# IMU 实时串口(可选)。接上云台后用于把相机系板子位姿补偿到整车系,
+# 消除云台转动导致的「车心跟着转」假象。读不到串口时自动退化为纯相机系。
+try:
+    from imu_serial import ImuReceiver, quat_to_R
+    _HAS_IMU = True
+except ImportError:
+    _HAS_IMU = False
+
 
 #=============================================================================
 #                          调 参 总 入 口
@@ -101,11 +109,11 @@ from armorDetect import armorDetector
 # 拖影超过约 30 px 数字就糊成一片, YOLO 必然检不到 —— 这就是"高速转起来丢失"的主因。
 # 想高速不丢, 曝光要压到 4000 以下; 但本机增益已到上限, 曝光一压画面就黑,
 # 所以真正的解法是"加光/开大光圈", 不是继续调参数。
-EXPOSURE_TIME_US = 10000.0
+EXPOSURE_TIME_US = 11000.0
 
 # 增益(dB)。只用来补亮度, 调大噪声同步变大(角点跟着抖)。
 # 注意: 本机增益上限只有 16.98 dB, 设 16 已经基本到顶, 再没有余量了
-GAIN_DB = 16.0
+GAIN_DB = 14.0
 
 # Gamma: 小于 1 提亮暗部, 大于 1 压暗。默认 0.7。
 # 实测: 继续往小调(0.5/0.35/0.2)画面确实变亮, 但数字与底板的对比度被压平,
@@ -114,7 +122,7 @@ GAIN_DB = 16.0
 CAMERA_GAMMA = 0.7
 
 # 目标帧率。YOLO 跟不上时降到 60/90, 能少些取流排队, 但时间分辨率变差
-TARGET_FPS = 120.0
+TARGET_FPS = 60
 
 # 分辨率。改了之后 CAMERA_MATRIX(内参) 必须重新标定, 否则距离全错
 IMAGE_WIDTH = 1440
@@ -123,7 +131,7 @@ IMAGE_HEIGHT = 1080
 
 #────────────────── ② 检测 ──────────────────
 # 置信度阈值(0~1)。
-DETECTION_CONFIDENCE = 0.2
+DETECTION_CONFIDENCE = 0.05
 
 # YOLO 推理输入尺寸。1440x1080 会被缩到这个尺寸再推理, 所以远处的小板子
 # 只有十几像素。
@@ -297,6 +305,76 @@ CAMERA_MATRIX, DISTORTION_COEFFS, INTRINSICS_SOURCE = _load_intrinsics()
 
 # 内参的逆, DLT 求解平移时要用
 INVERSE_CAMERA_MATRIX = np.linalg.inv(CAMERA_MATRIX)
+
+
+#──────────────────── ⑤.5 IMU 云台补偿(可选) ────────────────────
+# IMU 固定在云台上, 与炮口同轴同向(只有轴向几厘米平移, 可忽略)。
+# 四元数 q = R_chip2ref(芯片随云台转 -> 上电自拟参考系, 两者都是 +Z 竖直向上)。
+# 用它把 PnP 解出的「相机系」板子位姿补偿到静止参考系, 消除云台转动。
+#
+# 坐标系:
+#   相机系(OpenCV): +x右  +y下  +z前(光轴)
+#   IMU chip 系   : +z上, x/y 在水平面(芯片贴装朝向)
+#   IMU ref  系   : +z上, 上电自拟水平朝向
+#   整车/炮口系   : 静止, 炮口指向为前
+#
+# 相机与 IMU 芯片之间的安装旋转由 R_CAM2CHIP 配置。
+# 默认沿用原程序的轴映射: chip = [cam_z, -cam_x, -cam_y]。
+# 该默认值不是实测外参; 存在安装偏角时需要填写标定结果。
+USE_IMU_COMPENSATION = True      # 是否启用 IMU 云台转动补偿
+IMU_FRESH_MAX_AGE_S = 0.1        # 姿态过期时暂停观测和投影, 不切换滤波坐标系
+
+# 相机系 -> IMU chip 系的固定安装旋转, 实际参与位置/法线补偿与逆投影。
+R_CAM2CHIP = np.array(
+    [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]],
+    dtype=np.float64,
+)  # OpenCV camera (right, down, forward) -> chip (forward, left, up).
+
+
+def _cam2chip(p):
+    """相机系(右,下,前) -> IMU chip 系(+x前, +y左, +z上)。
+
+    相机与 IMU 都随云台、无相对旋转安装, 且镜头朝前、芯片 z 朝上:
+        相机'前'(+z) = chip'前'(+x)
+        相机'右'(+x) = chip'右'(= -y, 因为 chip y 朝左)
+        相机'下'(+y) = chip'下'(= -z)
+    =>  chip = [cam_z, -cam_x, -cam_y]
+    """
+    return R_CAM2CHIP @ np.asarray(p, dtype=np.float64)
+
+
+def imu_rotation_to_ref(q):
+    """Rotate camera-local EKF axes into reference EKF axes."""
+    camera_to_local = np.eye(3, dtype=np.float64)[[2, 0, 1], :]
+    chip_ref_to_ekf_ref = np.diag([1.0, -1.0, -1.0])
+    return chip_ref_to_ekf_ref @ quat_to_R(q) @ R_CAM2CHIP @ camera_to_local.T
+
+
+def _quat_yaw_deg(q):
+    """从四元数 R_chip2ref 提取「绕参考系竖直轴(+z)的偏航角」(度)。
+
+    yaw 角 = chip 的 +x(前)方向在 ref 水平面(xy)内的朝向角。
+    等价于把 R 的 +x 列向量取 atan2(y, x)。
+    """
+    R = quat_to_R(q)
+    # R 的第 0 列 = chip 的 +x 轴在 ref 系下的方向
+    return math.degrees(math.atan2(R[1, 0], R[0, 0]))
+
+
+def compensate_detection_to_ref(detection, q, normal_local=None):
+    """把 build_detection 的返回 (ekf_pos, yaw, err) 补偿到静止参考系。
+
+    位置和完整法线使用同一旋转。旧三元组接口没有法线时按固定安装倾角恢复,
+    主流程由 build_detection 直接旋转完整 PnP 结果, 不经过此近似接口。
+    """
+    ekf_pos, yaw, err = detection
+    rotation = imu_rotation_to_ref(q)
+    if normal_local is None:
+        # 三元组旧接口没有完整法线, 只能按安装倾角恢复; 主流程直接旋转 PnP 结果。
+        normal_local = (_rotation_z(yaw) @ _rotation_y(ARMOR_PITCH_RAD))[:, 0]
+    normal_ref = rotation @ normal_local
+    yaw_ref = _wrap_angle(math.atan2(normal_ref[1], normal_ref[0]))
+    return rotation @ ekf_pos, yaw_ref, err
 
 
 #────────────────── ⑥ 观测噪声: 决定 EKF "信测量"多少 ──────────────────
@@ -482,6 +560,8 @@ class TrackResult:
         # 每块板的瞄准量标准差: (方位角rad, 抬头角rad, 水平距离m)
         # 由滤波器协方差投影得到, 不是经验值。预测越久没人纠正, 这三个数越大
         self.plate_sigma = plate_sigma
+        self.rotation_to_ref = None
+        self.plate_position_covariance = None
 
     @property
     def matched_plate(self):
@@ -926,7 +1006,7 @@ class ArmorTracker:
                     continue
 
                 estimates.append(
-                    float(np.linalg.norm(position_a - position_b)) / spread
+                    float(np.linalg.norm((position_a - position_b)[:2])) / spread
                 )
 
         if not estimates:
@@ -1017,12 +1097,21 @@ class ArmorTracker:
             )
             plate_z.append(self._armor_z(self.x, armor_id))
             plate_sigma.append(self._aim_sigma(self.x, armor_id))
-        return TrackResult(
+        result = TrackResult(
             self.last_armor_id,
             plates,
             np.array(plate_z),
             plate_sigma,
         )
+        result.plate_position_covariance = []
+        for armor_id in range(self.armor_num):
+            angle = self._armor_angle(self.x, armor_id)
+            jacobian = np.zeros((3, 8), dtype=np.float64)
+            jacobian[0, 0] = jacobian[1, 2] = jacobian[2, 4] = 1.0
+            jacobian[0, 6] = -self.radius * math.sin(angle)
+            jacobian[1, 6] = self.radius * math.cos(angle)
+            result.plate_position_covariance.append(jacobian @ self.P @ jacobian.T)
+        return result
 
     def update(self, timestamp, detections):
         """
@@ -1123,6 +1212,10 @@ def aim_from_result(track_result, armor_id=None):
         armor_id = track_result.matched_id
 
     R_armor2ekf, T_armor2ekf = track_result.plates[armor_id]
+    rotation_to_ref = track_result.rotation_to_ref
+    if rotation_to_ref is not None:
+        # Camera-relative angles must not be calculated from reference positions.
+        T_armor2ekf = rotation_to_ref.T @ T_armor2ekf
     x, y, z = T_armor2ekf
 
     horizontal = math.hypot(x, y)
@@ -1134,6 +1227,23 @@ def aim_from_result(track_result, armor_id=None):
     }
 
     sigma = track_result.plate_sigma
+    if rotation_to_ref is not None:
+        if track_result.plate_position_covariance is None:
+            sigma = None
+        else:
+            covariance = track_result.plate_position_covariance[armor_id]
+            covariance = rotation_to_ref.T @ covariance @ rotation_to_ref
+            rho_sq = max(x * x + y * y, 1e-12)
+            rho = math.sqrt(rho_sq)
+            distance_sq = max(rho_sq + z * z, 1e-12)
+            jacobian = np.array([
+                [-y / rho_sq, x / rho_sq, 0.0],
+                [x*z / (rho*distance_sq), y*z / (rho*distance_sq), -rho / distance_sq],
+                [x / rho, y / rho, 0.0],
+            ])
+            aim_covariance = jacobian @ covariance @ jacobian.T
+            sigma = list(sigma) if sigma is not None else [None] * len(track_result.plates)
+            sigma[armor_id] = tuple(np.sqrt(np.maximum(np.diag(aim_covariance), 0.0)))
     if sigma is not None:
         yaw_std, pitch_std, distance_std = sigma[armor_id]
         aim["yaw_std_deg"] = math.degrees(yaw_std)
@@ -1322,7 +1432,7 @@ def _refine(image_points, solution):
     return refined_error, R_refined, T_refined
 
 
-def build_detection(corners):
+def build_detection(corners, rotation_to_ref=None):
     """
     把一块装甲板的角点变成 EKF 能吃的检测
 
@@ -1338,12 +1448,17 @@ def build_detection(corners):
 
     mean_error, R_armor2camera, T_armor2camera = solution
     R_armor2ekf = to_ekf_rotation(R_armor2camera)
+    position = to_ekf_axis(T_armor2camera)
+    if rotation_to_ref is not None:
+        # Transform the full PnP normal, including pitch and roll, with position.
+        R_armor2ekf = rotation_to_ref @ R_armor2ekf
+        position = rotation_to_ref @ position
 
     # 状态里的角度是外法线的方向。R 的第一列就是外法线,
     # 所以直接取 atan2(R[1,0], R[0,0]) 即可
     # (老代码写的 atan2(-R[1,0], -R[0,0]) + pi 和这个完全等价: 双负号本身已经带了 pi)
     yaw = _wrap_angle(math.atan2(R_armor2ekf[1, 0], R_armor2ekf[0, 0]))
-    return to_ekf_axis(T_armor2camera), yaw, mean_error
+    return position, yaw, mean_error
 
 
 #———————————————————————————————— 识别 ————————————————————————————————
@@ -1597,6 +1712,9 @@ def draw_plate(image, R_armor2ekf, T_armor2ekf, color):
     # 落在相机后面的装甲板没有投影意义, 直接跳过
     if T_armor2camera[2] <= 0.0:
         return
+    # 非有限值(IMU 补偿/EKF 发散时可能出现)同样跳过, 避免 projectPoints 产生 NaN
+    if not np.isfinite(R_armor2camera).all() or not np.isfinite(T_armor2camera).all():
+        return
 
     rvec, _ = cv2.Rodrigues(R_armor2camera)
     projected, _ = cv2.projectPoints(
@@ -1606,6 +1724,8 @@ def draw_plate(image, R_armor2ekf, T_armor2ekf, color):
         CAMERA_MATRIX,
         DISTORTION_COEFFS,
     )
+    if not np.isfinite(projected).all():
+        return
     points = projected.reshape(-1, 2).astype(np.int32).reshape(-1, 1, 2)
     cv2.polylines(image, [points], True, color, 2, cv2.LINE_AA)
 
@@ -1616,14 +1736,21 @@ def draw_plate(image, R_armor2ekf, T_armor2ekf, color):
         CAMERA_MATRIX,
         DISTORTION_COEFFS,
     )
+    if not np.isfinite(center).all():
+        return
     center_x, center_y = center.reshape(2)
     cv2.circle(image, (int(center_x), int(center_y)), 6, color, -1)
 
 
-def draw_model(image, track_result):
+def draw_model(image, track_result, rotation_to_ref=None):
     """画出 EKF 推出的四块装甲板, 统一用浅紫色"""
+    if rotation_to_ref is None:
+        rotation_to_ref = track_result.rotation_to_ref
     # OpenCV 是 BGR 顺序: 这里是 (B=255, G=140, R=205), 对应的 RGB 是 (205, 140, 255)
     for R_armor2ekf, T_armor2ekf in track_result.plates:
+        if rotation_to_ref is not None:
+            R_armor2ekf = rotation_to_ref.T @ R_armor2ekf
+            T_armor2ekf = rotation_to_ref.T @ T_armor2ekf
         draw_plate(image, R_armor2ekf, T_armor2ekf, (255, 140, 205))
 
 
@@ -1679,8 +1806,23 @@ class ArmorVision:
         self.tracker = ArmorTracker(armor_radius=armor_radius)
         self.use_filter = use_filter
 
+        # IMU 云台补偿(可选): 读串口四元数, 把相机系板子位姿转到静止参考系
+        self.imu = None
+        self.imu_enabled = USE_IMU_COMPENSATION and _HAS_IMU
+        self.imu_last_ref_id = None
+        if self.imu_enabled:
+            try:
+                self.imu = ImuReceiver()
+                if not self.imu.available:
+                    self.imu_enabled = False
+            except Exception as exc:
+                print("[IMU] 初始化失败, 关闭云台补偿: %s" % exc)
+                self.imu_enabled = False
+
     def reset(self):
         self.tracker.reset()
+        if self.imu is not None:
+            self.imu_last_ref_id = None
 
     def process(self, frame, timestamp, refine=True, forced_method=None,
                 want_panel=False):
@@ -1692,6 +1834,22 @@ class ArmorVision:
         """
         result = FrameResult()
 
+        # Pick one coordinate system for this frame before solving any plate.
+        # A stale IMU never switches a reference-frame tracker to camera data.
+        imu_ready = not self.imu_enabled
+        if self.imu_enabled and self.imu is not None:
+            imu_q, ref_id, flags = self.imu.read_quaternion()
+            if (ref_id is not None and self.imu_last_ref_id is not None
+                    and ref_id != self.imu_last_ref_id):
+                print("[IMU] Reference changed; reset vehicle tracker")
+                self.tracker.reset()
+            if ref_id is not None:
+                self.imu_last_ref_id = ref_id
+            imu_ready = (imu_q is not None
+                         and self.imu.is_fresh(IMU_FRESH_MAX_AGE_S))
+            if imu_ready:
+                result.rotation_to_ref = imu_rotation_to_ref(imu_q)
+
         for order, (box, corners) in enumerate(self.detector.detect_with_boxes(frame)):
             # 调试面板只画第一块, 多了画面放不下
             refined, info, panel = refine_corners(
@@ -1702,15 +1860,21 @@ class ArmorVision:
             if order == 0:
                 result.panel = panel
 
-            detection = build_detection(refined)
+            detection = build_detection(refined, result.rotation_to_ref)
             result.items.append(
                 FrameItem(box, corners, refined, info, detection, None)
             )
-            if detection is not None:
+            if detection is not None and imu_ready:
                 result.detections.append(detection)
 
         if self.use_filter:
-            result.track = self.tracker.update(timestamp, result.detections)
+            track = self.tracker.update(timestamp, result.detections)
+            # Continue internal prediction during brief IMU loss, but no overlay
+            # or camera-relative output is valid without the current attitude.
+            if imu_ready:
+                result.track = track
+                if track is not None:
+                    track.rotation_to_ref = result.rotation_to_ref
 
         return result
 
@@ -1723,6 +1887,7 @@ class FrameResult:
         self.detections = []
         self.track = None
         self.panel = None
+        self.rotation_to_ref = None
 
     @property
     def aim(self):
@@ -1979,7 +2144,7 @@ def run(
                 draw_panel(frame, result.panel)
 
             if result.track is not None:
-                draw_model(frame, result.track)
+                draw_model(frame, result.track, result.rotation_to_ref)
                 matched = result.track.matched_plate[1]
                 dz_text = " ".join("%+.3f" % v for v in vision.tracker.plate_dz)
                 lines.append(
@@ -2008,11 +2173,18 @@ def run(
                         )
                     )
 
-            lines.insert(0, "FPS %5.1f  refine %s  filter %s  %s" % (
+            imu_status = "imu off"
+            if vision.imu_enabled and vision.imu is not None:
+                if vision.imu.is_fresh(IMU_FRESH_MAX_AGE_S):
+                    imu_status = "imu LIVE ok:%d" % vision.imu.good_frames
+                else:
+                    imu_status = "imu STALE(crcErr:%d)" % vision.imu.bad_crc
+            lines.insert(0, "FPS %5.1f  refine %s  filter %s  %s  %s" % (
                 fps_value,
                 "on " if refine_enabled else "off",
                 "on " if filter_enabled else "off",
                 "auto" if forced_method is None else forced_method,
+                imu_status,
             ))
 
             frames_done += 1

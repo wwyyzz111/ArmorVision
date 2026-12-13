@@ -1,0 +1,175 @@
+# -*- coding: utf-8 -*-
+"""
+BMI088 IMU 实时串口读取模块。
+
+协议与 src/BMI088/calibrate.py 的 deframe() 完全一致：
+    帧头 5A A5, 帧长 29 字节, CRC16/CCITT-FALSE(0x1021/0xFFFF),
+    四元数 [w,x,y,z] 位于 offset 9~24 (4 个 float32 小端),
+    offset 25 = ref_id, offset 26 = flags (bit0 = VALID)。
+
+对外提供:
+    ImuReceiver.read_quaternion() -> (q[4] wxyz, ref_id, flags) 或 (None, None, None)
+    ImuReceiver.is_fresh(max_age_s) -> bool  数据是否新鲜(判活)
+    ImuReceiver.ref_id_changed()   -> bool   姿态参考是否刚重建过
+
+四元数含义(见 BMI088.h / TODO.md):
+    q = R_chip2ref, 即 IMU 芯片(随云台转) -> 上电自拟参考系(+Z 竖直向上)。
+    因为 IMU 固定在云台上、与炮口同轴同向(只有轴向几厘米平移),
+    所以「IMU 系 ≈ 炮口系」, 用 q 反解云台转动是成立的。
+
+依赖: pyserial (pip install pyserial)
+"""
+
+import struct
+import time
+
+import numpy as np
+
+# ————————————— 串口参数(与主控固件一致) —————————————
+SERIAL_PORT = "COM10"
+# 注意: 实测 IMU 固件实际波特率是 921600(CH347 双串口, 数据走 A 口=COM10),
+# 不是协议文档里写的 460800。460800 下解出来全是乱码(无 5A A5 帧头)。
+SERIAL_BAUD = 921600
+
+# 四元数帧协议
+_FRAME_HEADER = b"\x5a\xa5"
+_FRAME_LEN = 29
+
+
+def _crc_table():
+    t = []
+    for i in range(256):
+        c = i << 8
+        for _ in range(8):
+            c = ((c << 1) ^ 0x1021) & 0xFFFF if c & 0x8000 else (c << 1) & 0xFFFF
+        t.append(c)
+    return t
+
+
+_CRC = _crc_table()
+
+
+def crc16(data):
+    """CRC-16/CCITT-FALSE: 多项式 0x1021, 初值 0xFFFF, 不反射, 不异或。"""
+    crc = 0xFFFF
+    for b in data:
+        crc = ((crc << 8) & 0xFFFF) ^ _CRC[((crc >> 8) ^ b) & 0xFF]
+    return crc
+
+
+def quat_to_R(q):
+    """单位四元数 [w,x,y,z] -> 3x3 旋转矩阵 R_chip2ref。"""
+    q = np.asarray(q, dtype=np.float64)
+    n = np.linalg.norm(q)
+    if n < 1e-12:
+        return np.eye(3)
+    w, x, y, z = q / n
+    return np.array([
+        [1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y)],
+        [2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x)],
+        [2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)],
+    ], dtype=np.float64)
+
+
+class ImuReceiver:
+    """BMI088 四元数实时接收器(线程安全, 只在主线程 poll)。"""
+
+    def __init__(self, port=SERIAL_PORT, baud=SERIAL_BAUD):
+        self.port = port
+        self.baud = baud
+        self._serial = None
+        self._rx_buf = bytearray()
+        self._latest_quat = None      # [w,x,y,z]
+        self._latest_ref_id = None
+        self._latest_flags = 0
+        self._last_rx_local = None    # 视觉本地接收时刻(判活用)
+        self._prev_ref_id = None      # 检测 ref_id 变化(姿态参考重建)
+        self.good_frames = 0
+        self.bad_crc = 0
+        self._open()
+
+    def _open(self):
+        try:
+            import serial
+        except ImportError:
+            print("[IMU] 缺少 pyserial, 请 pip install pyserial。将以「无 IMU」模式运行。")
+            return
+        try:
+            self._serial = serial.Serial(
+                port=self.port, baudrate=self.baud, timeout=0.05,
+                bytesize=serial.EIGHTBITS, parity=serial.PARITY_NONE,
+                stopbits=serial.STOPBITS_ONE,
+            )
+            self._serial.reset_input_buffer()
+            print("[IMU] 已打开 %s @ %d 8N1" % (self.port, self.baud))
+        except Exception as exc:
+            print("[IMU] 打开 %s 失败: %s (将以「无 IMU」模式运行)" % (self.port, exc))
+            self._serial = None
+
+    @property
+    def available(self):
+        return self._serial is not None
+
+    def poll(self):
+        """非阻塞读串口字节并解析, 更新最新四元数缓存。每帧调用一次即可。"""
+        if self._serial is None:
+            return
+        try:
+            # 一次读尽当前缓冲的全部字节(in_waiting), 避免高波特率下残留
+            n = self._serial.in_waiting
+            if n <= 0:
+                return
+            chunk = self._serial.read(n)
+        except (OSError, ValueError):
+            return
+        if not chunk:
+            return
+        self._rx_buf.extend(chunk)
+        while len(self._rx_buf) >= _FRAME_LEN:
+            idx = self._rx_buf.find(_FRAME_HEADER)
+            if idx < 0:
+                self._rx_buf = self._rx_buf[-1:]
+                return
+            if idx > 0:
+                del self._rx_buf[:idx]
+            if len(self._rx_buf) < _FRAME_LEN:
+                return
+            frame = bytes(self._rx_buf[:_FRAME_LEN])
+            if crc16(frame[:27]) != int.from_bytes(frame[27:29], "little"):
+                self.bad_crc += 1
+                del self._rx_buf[:1]
+                continue
+            # 解析: seq=frame[4], t_us=frame[5:9], q=frame[9:25], ref_id=frame[25], flags=frame[26]
+            qw, qx, qy, qz = struct.unpack_from("<4f", frame, 9)
+            ref_id = frame[25]
+            flags = frame[26]
+            q = np.array([qw, qx, qy, qz], dtype=np.float64)
+            if (flags & 0x01) and np.isfinite(q).all():
+                self._latest_quat = q
+                self._latest_flags = flags
+                self._latest_ref_id = ref_id
+                self._last_rx_local = time.perf_counter()
+            self.good_frames += 1
+            del self._rx_buf[:_FRAME_LEN]
+
+    def read_quaternion(self):
+        """返回 (q[4] wxyz, ref_id, flags)。无有效帧返回 (None, None, 0)。"""
+        self.poll()
+        if self._latest_quat is None:
+            return None, None, 0
+        return self._latest_quat, self._latest_ref_id, self._latest_flags
+
+    def is_fresh(self, max_age_s=0.1):
+        """数据是否新鲜(最近有效帧在 max_age_s 内)。"""
+        if self._last_rx_local is None:
+            return False
+        return (time.perf_counter() - self._last_rx_local) < max_age_s
+
+    def ref_id_changed(self):
+        """姿态参考是否刚重建过(ref_id 变化)。调用后重置内部标记。"""
+        if self._prev_ref_id is None:
+            self._prev_ref_id = self._latest_ref_id
+            return False
+        changed = self._latest_ref_id != self._prev_ref_id
+        self._prev_ref_id = self._latest_ref_id
+        return changed

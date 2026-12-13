@@ -1,26 +1,27 @@
-# Python 缓存
+# Python cache
 __pycache__/
 *.py[cod]
 *$py.class
 
-# 虚拟环境
+# Virtual environments
 venv/
 env/
 .venv/
 
-# 备份目录
-_backup_回退前_1203/
+# Backup directories (use wildcard so encoding never breaks the rule)
+_backup_*/
 
-# 备份文件(改标定/改配置前的临时副本, 不应进仓库)
+# Backup files (temporary copies before edits, should not be committed)
 *.bak
 *.bak_*
 *.orig
 *~
+*.before_*
 
-# 标定采集图: 每次标定都会重新采, 而且几千张 PNG 体积很大
-# (src/Camera/capture/ 下已入库的旧图仍然保留, 这一条只挡新产生的)
+# Calibration captures: recollected every time, thousands of PNGs are large
 prev_*/
 calibrate_save/
+src/Camera/capture/
 
 # IDE
 .idea/
@@ -28,10 +29,6 @@ calibrate_save/
 *.swp
 *.swo
 
-# 系统文件
+# OS
 .DS_Store
 Thumbs.db
-
-# �궨�ɼ�ͼ(һ���Բ���, ÿ�α궨�����ز�)
-src/Camera/capture/
-
