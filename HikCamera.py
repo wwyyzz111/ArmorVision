@@ -50,7 +50,7 @@ def _is_mvimport(path):
 
 def _is_runtime(path):
     """运行时目录里必须有相机控制 DLL"""
-    return bool(path and os.path.isfile(os.path.join(path, "MvCameraControl.dll")))
+    return bool(path and (os.path.isfile(os.path.join(path, "MvCameraControl.dll")) or os.path.isfile(os.path.join(path, "libMvCameraControl.so"))))
 
 
 def _candidate_roots():
@@ -85,6 +85,13 @@ def _candidate_roots():
         except OSError:
             continue
 
+
+    # 4) Linux / Jetson: /opt/MVS 布局
+    for arch in ("aarch64", "x64", "amd64", "arm64"):
+        d = os.path.join("/opt/MVS", "Samples", arch, "Python", "MvImport")
+        if os.path.isdir(d):
+            roots.append(d)
+            roots.append("/opt/MVS")
     return roots
 
 
@@ -104,6 +111,8 @@ def _locate_sdk():
 
     # 再定运行时 DLL 目录
     runtime_candidates = [
+        "/opt/MVS/lib/aarch64",
+        "/opt/MVS/lib",
         r"C:\Program Files (x86)\Common Files\MVS\Runtime\Win64_x64",
         r"C:\Program Files\Common Files\MVS\Runtime\Win64_x64",
         r"C:\Program Files (x86)\MVS\Runtime\Win64_x64",
@@ -140,6 +149,20 @@ os.environ["PATH"] = MVS_RUNTIME + os.pathsep + os.environ.get("PATH", "")
 if hasattr(os, "add_dll_directory"):
     os.add_dll_directory(MVS_RUNTIME)
 sys.path.insert(0, MV_IMPORT)
+
+if os.name == "posix":
+    # Linux/Jetson: MVS 的 Python 包装靠这个环境变量找 libMvCameraControl.so
+    if os.path.isdir("/opt/MVS/lib/aarch64"):
+        os.environ.setdefault("MVCAM_COMMON_RUNENV", "/opt/MVS/lib")
+    import ctypes as _ct
+    for _d in ("/opt/MVS/lib/aarch64", "/opt/MVS/lib"):
+        _so = os.path.join(_d, "libMvCameraControl.so")
+        if os.path.isfile(_so):
+            try:
+                _ct.CDLL(_so, mode=_ct.RTLD_GLOBAL)
+            except OSError:
+                pass
+            break
 
 from MvCameraControl_class import *
 
