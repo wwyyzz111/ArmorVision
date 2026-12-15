@@ -60,8 +60,11 @@
 """
 
 import math
+import json
 import queue
 import threading
+import time
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -318,36 +321,61 @@ INVERSE_CAMERA_MATRIX = np.linalg.inv(CAMERA_MATRIX)
 #   IMU ref  系   : +z上, 上电自拟水平朝向
 #   整车/炮口系   : 静止, 炮口指向为前
 #
-# 相机与 IMU 芯片之间的安装旋转由 R_CAM2CHIP 配置。
-# 默认沿用原程序的轴映射: chip = [cam_z, -cam_x, -cam_y]。
-# 该默认值不是实测外参; 存在安装偏角时需要填写标定结果。
+# 相机与 IMU 芯片之间的手眼外参由标定文件提供, 不使用名义轴映射代替实测值。
 USE_IMU_COMPENSATION = True      # 是否启用 IMU 云台转动补偿
 IMU_FRESH_MAX_AGE_S = 0.1        # 姿态过期时暂停观测和投影, 不切换滤波坐标系
 
-# 相机系 -> IMU chip 系的固定安装旋转, 实际参与位置/法线补偿与逆投影。
-R_CAM2CHIP = np.array(
-    [[0.0, 0.0, 1.0], [-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]],
-    dtype=np.float64,
-)  # OpenCV camera (right, down, forward) -> chip (forward, left, up).
+# p_chip = R_CAM2CHIP @ p_camera_cv + T_CAM2CHIP; translation is meters.
+CAMERA_IMU_EXTRINSIC_PATH = (
+    Path(__file__).resolve().parent / "src" / "Camera" / "camera_imu_extrinsic.json"
+)
+
+
+def _load_camera_imu_extrinsic(path=CAMERA_IMU_EXTRINSIC_PATH):
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"Missing camera-IMU hand-eye calibration: {path}. "
+            "Run src/Camera/calibrate_camera_imu.py first."
+        )
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    if cfg.get("calibrated") is not True:
+        raise ValueError(f"Extrinsic calibration is not marked calibrated: {path}")
+    rotation = np.asarray(cfg["R_camera_to_gimbal"], dtype=np.float64)
+    translation = np.asarray(cfg["t_camera_to_gimbal_m"], dtype=np.float64).reshape(-1)
+    if rotation.shape != (3, 3) or translation.shape != (3,):
+        raise ValueError("Extrinsic rotation/translation must be 3x3 and length 3")
+    if (not np.isfinite(rotation).all() or not np.isfinite(translation).all()
+            or abs(np.linalg.det(rotation) - 1.0) > 1e-3
+            or np.linalg.norm(rotation.T @ rotation - np.eye(3)) > 1e-3):
+        raise ValueError("Extrinsic file contains an invalid rigid transform")
+    print("[外参] 已加载 %s | t=%s m" % (path.name, np.round(translation, 4)))
+    return rotation, translation
+
+
+R_CAM2CHIP, T_CAM2CHIP = _load_camera_imu_extrinsic()
 
 
 def _cam2chip(p):
-    """相机系(右,下,前) -> IMU chip 系(+x前, +y左, +z上)。
+    """Transform a point/vector in OpenCV camera axes into IMU chip axes."""
+    return R_CAM2CHIP @ np.asarray(p, dtype=np.float64) + T_CAM2CHIP
 
-    相机与 IMU 都随云台、无相对旋转安装, 且镜头朝前、芯片 z 朝上:
-        相机'前'(+z) = chip'前'(+x)
-        相机'右'(+x) = chip'右'(= -y, 因为 chip y 朝左)
-        相机'下'(+y) = chip'下'(= -z)
-    =>  chip = [cam_z, -cam_x, -cam_y]
-    """
-    return R_CAM2CHIP @ np.asarray(p, dtype=np.float64)
+
+def imu_transform_to_ref(q):
+    """Return camera-local EKF -> static reference EKF rigid transform."""
+    camera_cv_from_local = np.array(
+        [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]],
+        dtype=np.float64,
+    )
+    local_from_chip = np.diag([1.0, -1.0, -1.0])
+    chip_to_ref = quat_to_R(q)
+    rotation = local_from_chip @ chip_to_ref @ R_CAM2CHIP @ camera_cv_from_local
+    translation = local_from_chip @ chip_to_ref @ T_CAM2CHIP
+    return rotation, translation
 
 
 def imu_rotation_to_ref(q):
-    """Rotate camera-local EKF axes into reference EKF axes."""
-    camera_to_local = np.eye(3, dtype=np.float64)[[2, 0, 1], :]
-    chip_ref_to_ekf_ref = np.diag([1.0, -1.0, -1.0])
-    return chip_ref_to_ekf_ref @ quat_to_R(q) @ R_CAM2CHIP @ camera_to_local.T
+    """Compatibility helper for callers needing only the rotational part."""
+    return imu_transform_to_ref(q)[0]
 
 
 def _quat_yaw_deg(q):
@@ -368,13 +396,13 @@ def compensate_detection_to_ref(detection, q, normal_local=None):
     主流程由 build_detection 直接旋转完整 PnP 结果, 不经过此近似接口。
     """
     ekf_pos, yaw, err = detection
-    rotation = imu_rotation_to_ref(q)
+    rotation, offset = imu_transform_to_ref(q)
     if normal_local is None:
         # 三元组旧接口没有完整法线, 只能按安装倾角恢复; 主流程直接旋转 PnP 结果。
         normal_local = (_rotation_z(yaw) @ _rotation_y(ARMOR_PITCH_RAD))[:, 0]
     normal_ref = rotation @ normal_local
     yaw_ref = _wrap_angle(math.atan2(normal_ref[1], normal_ref[0]))
-    return rotation @ ekf_pos, yaw_ref, err
+    return rotation @ ekf_pos + offset, yaw_ref, err
 
 
 #────────────────── ⑥ 观测噪声: 决定 EKF "信测量"多少 ──────────────────
@@ -1215,7 +1243,9 @@ def aim_from_result(track_result, armor_id=None):
     rotation_to_ref = track_result.rotation_to_ref
     if rotation_to_ref is not None:
         # Camera-relative angles must not be calculated from reference positions.
-        T_armor2ekf = rotation_to_ref.T @ T_armor2ekf
+        translation_to_ref = (np.zeros(3) if track_result.translation_to_ref is None
+                              else track_result.translation_to_ref)
+        T_armor2ekf = rotation_to_ref.T @ (T_armor2ekf - translation_to_ref)
     x, y, z = T_armor2ekf
 
     horizontal = math.hypot(x, y)
@@ -1261,6 +1291,97 @@ def aim_from_result(track_result, armor_id=None):
         aim["trusted"] = None
 
     return aim
+
+
+def angle_delta_from_imu_reference(track_result, imu_quaternion, armor_id=None):
+    """Return target yaw/pitch errors relative to the current IMU attitude.
+
+    Target coordinates are in the IMU startup reference frame; output is a
+    shortest-path yaw increment and an up-positive pitch increment, in radians.
+    """
+    if track_result is None or imu_quaternion is None:
+        return None
+    if armor_id is None:
+        armor_id = track_result.matched_id
+    target = np.asarray(track_result.plates[armor_id][1], dtype=np.float64)
+    if target.shape != (3,) or not np.isfinite(target).all():
+        return None
+
+    target_yaw = math.atan2(target[1], target[0])
+    target_pitch = math.atan2(-target[2], max(math.hypot(target[0], target[1]), 1e-9))
+
+    # IMU q maps chip axes into its startup reference. Convert chip +X forward
+    # into the project's reference EKF axes (forward, right, down).
+    rotation = quat_to_R(imu_quaternion)
+    forward = np.array([rotation[0, 0], -rotation[1, 0], -rotation[2, 0]])
+    current_yaw = math.atan2(forward[1], forward[0])
+    current_pitch = math.atan2(
+        -forward[2], max(math.hypot(forward[0], forward[1]), 1e-9)
+    )
+    yaw_delta = _wrap_angle(target_yaw - current_yaw)
+    pitch_delta = target_pitch - current_pitch
+    return yaw_delta, pitch_delta
+
+
+#────────────────────────── 开火裁决(电平语义) ──────────────────────────
+# fire=0x01 表示「目标已锁定 + 允许射击」, 是一个持续电平, 不是单次点射脉冲。
+# 开火条件(保守):
+#   ① 瞄准协方差收敛(aim["trusted"]): yaw/pitch 标准差都 ≤ AIM_TRUST_DEG
+#   ② 云台已基本对准: |yaw_delta| 与 |pitch_delta| 都 ≤ FIRE_ANGLE_DEG
+#   ③ 距离在弹道有效区间 [FIRE_DIST_MIN_M, FIRE_DIST_MAX_M] 内
+#   ④ 连续 FIRE_DEBOUNCE_ON 帧都满足才置 1(去抖, 防单帧噪声误触发)
+#   ⑤ 连续 FIRE_DEBOUNCE_OFF 帧不满足才拉回 0(滞后, 防反复抖动)
+FIRE_ANGLE_DEG = 2.0        # 云台对准误差门限(度)
+FIRE_DIST_MIN_M = 0.5       # 最近有效距离(米)
+FIRE_DIST_MAX_M = 6.0       # 最远有效距离(米)
+FIRE_DEBOUNCE_ON = 8        # 连续满足多少帧才开火(~130ms @60fps)
+FIRE_DEBOUNCE_OFF = 6       # 连续不满足多少帧才停火
+
+
+class FireArbiter:
+    """开火裁决器: 把逐帧的「能否开火」布尔值去抖成一个稳定的 fire 电平。"""
+
+    def __init__(self):
+        self._on_count = 0
+        self._off_count = 0
+        self.state = False
+
+    def update(self, should_fire):
+        """输入本帧是否满足开火条件, 返回去抖后的 fire 电平。"""
+        if should_fire:
+            self._on_count += 1
+            self._off_count = 0
+        else:
+            self._off_count += 1
+            self._on_count = 0
+
+        if not self.state and self._on_count >= FIRE_DEBOUNCE_ON:
+            self.state = True
+        elif self.state and self._off_count >= FIRE_DEBOUNCE_OFF:
+            self.state = False
+        return self.state
+
+    def reset(self):
+        self._on_count = 0
+        self._off_count = 0
+        self.state = False
+
+
+def fire_decision(aim, yaw_delta, pitch_delta):
+    """逐帧判断「此刻是否满足开火条件」。返回 bool。
+
+    aim 为 None(无目标/无协方差)时直接 False; 其余按上面 ①~③ 逐条判定。
+    """
+    if aim is None or aim.get("trusted") is not True:
+        return False
+    dist = aim.get("distance_m")
+    if dist is None or not (FIRE_DIST_MIN_M <= dist <= FIRE_DIST_MAX_M):
+        return False
+    if abs(math.degrees(yaw_delta)) > FIRE_ANGLE_DEG:
+        return False
+    if abs(math.degrees(pitch_delta)) > FIRE_ANGLE_DEG:
+        return False
+    return True
 
 
 #———————————————————————————————— PnP 解算 ————————————————————————————————
@@ -1432,7 +1553,7 @@ def _refine(image_points, solution):
     return refined_error, R_refined, T_refined
 
 
-def build_detection(corners, rotation_to_ref=None):
+def build_detection(corners, rotation_to_ref=None, translation_to_ref=None):
     """
     把一块装甲板的角点变成 EKF 能吃的检测
 
@@ -1452,7 +1573,9 @@ def build_detection(corners, rotation_to_ref=None):
     if rotation_to_ref is not None:
         # Transform the full PnP normal, including pitch and roll, with position.
         R_armor2ekf = rotation_to_ref @ R_armor2ekf
-        position = rotation_to_ref @ position
+        offset = (np.zeros(3, dtype=np.float64) if translation_to_ref is None
+                  else np.asarray(translation_to_ref, dtype=np.float64))
+        position = rotation_to_ref @ position + offset
 
     # 状态里的角度是外法线的方向。R 的第一列就是外法线,
     # 所以直接取 atan2(R[1,0], R[0,0]) 即可
@@ -1746,11 +1869,13 @@ def draw_model(image, track_result, rotation_to_ref=None):
     """画出 EKF 推出的四块装甲板, 统一用浅紫色"""
     if rotation_to_ref is None:
         rotation_to_ref = track_result.rotation_to_ref
+    translation_to_ref = track_result.translation_to_ref
     # OpenCV 是 BGR 顺序: 这里是 (B=255, G=140, R=205), 对应的 RGB 是 (205, 140, 255)
     for R_armor2ekf, T_armor2ekf in track_result.plates:
         if rotation_to_ref is not None:
             R_armor2ekf = rotation_to_ref.T @ R_armor2ekf
-            T_armor2ekf = rotation_to_ref.T @ T_armor2ekf
+            offset = (np.zeros(3) if translation_to_ref is None else translation_to_ref)
+            T_armor2ekf = rotation_to_ref.T @ (T_armor2ekf - offset)
         draw_plate(image, R_armor2ekf, T_armor2ekf, (255, 140, 205))
 
 
@@ -1833,6 +1958,7 @@ class ArmorVision:
         .track 滤波后的位姿(None 表示还没有可信目标), .panel 调试面板数据
         """
         result = FrameResult()
+        imu_q = None
 
         # Pick one coordinate system for this frame before solving any plate.
         # A stale IMU never switches a reference-frame tracker to camera data.
@@ -1848,7 +1974,9 @@ class ArmorVision:
             imu_ready = (imu_q is not None
                          and self.imu.is_fresh(IMU_FRESH_MAX_AGE_S))
             if imu_ready:
-                result.rotation_to_ref = imu_rotation_to_ref(imu_q)
+                (result.rotation_to_ref,
+                 result.translation_to_ref) = imu_transform_to_ref(imu_q)
+                result.imu_quaternion = np.asarray(imu_q, dtype=np.float64).copy()
 
         for order, (box, corners) in enumerate(self.detector.detect_with_boxes(frame)):
             # 调试面板只画第一块, 多了画面放不下
@@ -1860,7 +1988,9 @@ class ArmorVision:
             if order == 0:
                 result.panel = panel
 
-            detection = build_detection(refined, result.rotation_to_ref)
+            detection = build_detection(
+                refined, result.rotation_to_ref, result.translation_to_ref
+            )
             result.items.append(
                 FrameItem(box, corners, refined, info, detection, None)
             )
@@ -1875,6 +2005,7 @@ class ArmorVision:
                 result.track = track
                 if track is not None:
                     track.rotation_to_ref = result.rotation_to_ref
+                    track.translation_to_ref = result.translation_to_ref
 
         return result
 
@@ -1888,6 +2019,8 @@ class FrameResult:
         self.track = None
         self.panel = None
         self.rotation_to_ref = None
+        self.translation_to_ref = None
+        self.imu_quaternion = None
 
     @property
     def aim(self):
@@ -2057,7 +2190,10 @@ def run(
     stop_event = threading.Event()
 
     vision = ArmorVision(use_filter=use_filter)
+    program_start = time.perf_counter()
+    fire_arbiter = FireArbiter()
     print("[init] YOLO 就绪, 等待相机画面", flush=True)
+    print("[SERIAL TX] angle frame enabled; fire 电平由瞄准裁决决定", flush=True)
 
     camera_thread = threading.Thread(
         target=camera_worker,
@@ -2121,6 +2257,29 @@ def run(
                 forced_method=forced_method,
                 want_panel=show_panel,
             )
+
+            angle_tx_status = "TX --"
+            if (result.track is not None and result.imu_quaternion is not None
+                    and vision.imu is not None and vision.imu.is_fresh(IMU_FRESH_MAX_AGE_S)):
+                angle_delta = angle_delta_from_imu_reference(
+                    result.track, result.imu_quaternion
+                )
+                if angle_delta is not None:
+                    yaw_delta, pitch_delta = angle_delta
+                    # 开火裁决: 由瞄准可信度 + 对准误差 + 距离 + 去抖 共同决定 fire 电平
+                    aim = aim_from_result(result.track)
+                    should_fire = fire_decision(aim, yaw_delta, pitch_delta)
+                    fire = fire_arbiter.update(should_fire)
+                    timestamp_ms = max(0, int((timestamp - program_start) * 1000.0))
+                    sent = vision.imu.send_angle_delta(
+                        yaw_delta, pitch_delta, timestamp_ms, fire=fire
+                    )
+                    angle_tx_status = (
+                        "TX yaw %+6.2f pitch %+6.2f deg t=%dms fire=%d"
+                        % (math.degrees(yaw_delta), math.degrees(pitch_delta),
+                           timestamp_ms, 1 if fire else 0)
+                        if sent else "TX ERROR"
+                    )
 
             lines = []
             for order, item in enumerate(result.items):
@@ -2186,6 +2345,7 @@ def run(
                 "auto" if forced_method is None else forced_method,
                 imu_status,
             ))
+            lines.append(angle_tx_status)
 
             frames_done += 1
             frame_count += 1

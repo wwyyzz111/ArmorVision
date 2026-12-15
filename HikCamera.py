@@ -204,16 +204,34 @@ class HikCamera:
             if self.cam is not None:
                 return
 
-            # 枚举设备并直接使用第一台海康相机
+            # 枚举 USB 和 GigE 相机。先检查返回码/数量，避免空设备表解引用空指针。
             device_list = MV_CC_DEVICE_INFO_LIST()
-            MvCamera.MV_CC_EnumDevices(MV_USB_DEVICE, device_list)
+            layer_types = MV_USB_DEVICE | MV_GIGE_DEVICE
+            ret = MvCamera.MV_CC_EnumDevices(layer_types, device_list)
+            if ret != 0:
+                raise RuntimeError("MVS 枚举设备失败: 0x%08x" % ret)
+            if device_list.nDeviceNum <= 0:
+                raise RuntimeError(
+                    "MVS 没有枚举到 USB/GigE 相机；请先确认 MVS 客户端能看到相机，"
+                    "并关闭其它占用相机的程序。"
+                )
             dev_info = cast(device_list.pDeviceInfo[0], POINTER(MV_CC_DEVICE_INFO)).contents
 
             # 创建相机句柄并打开设备
             self.cam = MvCamera()
-            self.cam.MV_CC_CreateHandle(dev_info)
+            ret = self.cam.MV_CC_CreateHandle(dev_info)
+            if ret != 0:
+                self.cam = None
+                raise RuntimeError("MVS 创建相机句柄失败: 0x%08x" % ret)
             self.handle_created = True
-            self.cam.MV_CC_OpenDevice(ACCESS_MODE, 0)
+            ret = self.cam.MV_CC_OpenDevice(ACCESS_MODE, 0)
+            if ret != 0:
+                self.cam.MV_CC_DestroyHandle()
+                self.cam = None
+                self.handle_created = False
+                raise RuntimeError(
+                    "MVS 打开相机失败: 0x%08x；检查设备占用和访问权限" % ret
+                )
             self.device_opened = True
 
             # 固定为连续采集和手动曝光/增益

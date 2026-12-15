@@ -35,6 +35,13 @@ SERIAL_BAUD = 921600
 _FRAME_HEADER = b"\x5a\xa5"
 _FRAME_LEN = 29
 
+# Outgoing angle-only debug command. Keep in sync with the controller parser.
+# The fire byte is deliberately fixed at 0x00 in this vision build.
+_COMMAND_HEADER = b"\xa5\x5a"
+_COMMAND_TAIL = b"\x0d\x0a"
+_COMMAND_ANGLE_SCALE = 10000.0  # radians -> signed int16
+_COMMAND_STRUCT = "<BhhI"   # fire(0/1), yaw_delta, pitch_delta, ms_since_app_start
+
 
 def _crc_table():
     t = []
@@ -55,6 +62,25 @@ def crc16(data):
     for b in data:
         crc = ((crc << 8) & 0xFFFF) ^ _CRC[((crc >> 8) ^ b) & 0xFF]
     return crc
+
+
+def build_angle_command(yaw_delta_rad, pitch_delta_rad, timestamp_ms, fire=False):
+    """Build an angle frame. fire=0x01 表示锁定+允许射击(电平), 否则 0x00。
+
+    Layout: A5 5A | fire(B) | yaw_i16 | pitch_i16 | time_u32_ms | CRC16_LE | 0D 0A
+    CRC is CRC-16/CCITT-FALSE over header and payload, excluding CRC and tail.
+    """
+    yaw_scaled = int(round(float(yaw_delta_rad) * _COMMAND_ANGLE_SCALE))
+    pitch_scaled = int(round(float(pitch_delta_rad) * _COMMAND_ANGLE_SCALE))
+    if not (-32768 <= yaw_scaled <= 32767 and -32768 <= pitch_scaled <= 32767):
+        raise ValueError("Angle delta exceeds signed int16 range")
+    timestamp_ms = int(timestamp_ms) & 0xFFFFFFFF
+    fire_byte = 0x01 if fire else 0x00
+    payload = _COMMAND_HEADER + struct.pack(
+        _COMMAND_STRUCT, fire_byte, yaw_scaled, pitch_scaled, timestamp_ms
+    )
+    checksum = crc16(payload)
+    return payload + struct.pack("<H", checksum) + _COMMAND_TAIL
 
 
 def quat_to_R(q):
@@ -158,6 +184,21 @@ class ImuReceiver:
         if self._latest_quat is None:
             return None, None, 0
         return self._latest_quat, self._latest_ref_id, self._latest_flags
+
+    def send_angle_delta(self, yaw_delta_rad, pitch_delta_rad, timestamp_ms, fire=False):
+        """Send angle increments on the same full-duplex serial handle.
+
+        fire=0x01 表示锁定+允许射击(电平语义), 由调用方经 fire_decision 裁决后传入。
+        """
+        if self._serial is None:
+            return False
+        frame = build_angle_command(yaw_delta_rad, pitch_delta_rad, timestamp_ms, fire)
+        try:
+            written = self._serial.write(frame)
+            return written == len(frame)
+        except (OSError, ValueError) as exc:
+            print("[SERIAL TX] angle frame failed: %s" % exc)
+            return False
 
     def is_fresh(self, max_age_s=0.1):
         """数据是否新鲜(最近有效帧在 max_age_s 内)。"""
