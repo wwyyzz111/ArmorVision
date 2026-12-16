@@ -70,6 +70,11 @@ from pathlib import Path
 import cv2
 import numpy as np
 
+# TensorRT 8.5 的 python 绑定里写了 np.bool (numpy>=1.24 已删掉这个别名),
+# 不补上加载 .engine 时会 AttributeError: module 'numpy' has no attribute 'bool'
+if not hasattr(np, "bool"):
+    np.bool = np.bool_
+
 from armorDetect import armorDetector
 
 # IMU 实时串口(可选)。接上云台后用于把相机系板子位姿补偿到整车系,
@@ -150,7 +155,7 @@ DETECTION_MAX_TARGETS = 3
 #   改成 "best_fp16.engine" 即可, 其它代码不用动。
 # 注意: .engine 与本机 GPU 架构绑定, 必须在目标机器上编译, 不能直接从台式机拷过去;
 # 重建方法见 deploy/README.md
-DETECTION_MODEL = "best.pt"
+DETECTION_MODEL = "best_py_768.engine"
 
 
 #──────────────── ③ 角点细化: 决定 PnP 的输入精度(米级误差来源) ──────────────
@@ -2414,9 +2419,15 @@ main = run
 if __name__ == "__main__":
     import sys as _sys
     _stream = 0
+    _show = True
     for _i, _a in enumerate(_sys.argv):
         if _a == "--stream" and _i + 1 < len(_sys.argv):
             _stream = int(_sys.argv[_i + 1])
         elif _a.startswith("--stream="):
             _stream = int(_a.split("=", 1)[1])
-    run(stream_port=_stream)
+        elif _a == "--no-show":
+            _show = False
+    # Linux 且没有 X 显示(SSH 无头)时 cv2.imshow 会直接崩, 自动关掉窗口
+    if os.name != "nt" and not os.environ.get("DISPLAY"):
+        _show = False
+    run(show=_show, stream_port=_stream)
