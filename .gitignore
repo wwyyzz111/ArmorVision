@@ -32,3 +32,14 @@ src/Camera/capture/
 # OS
 .DS_Store
 Thumbs.db
+
+# C++ build (ArmorVision_CPP / cpp)
+cpp/build/
+cpp/bin/
+build/
+bin/
+*.o
+*.obj
+*.so
+*.a
+*.engine
