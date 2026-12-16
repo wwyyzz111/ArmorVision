@@ -180,23 +180,31 @@ void ImuReceiver::poll() {
 
         if (rx_buf_.size() < FRAME_LEN) return;
 
-        // CRC 校验: 对前 27 字节
-        uint16_t crc_rx = static_cast<uint16_t>(rx_buf_[27] | (rx_buf_[28] << 8));
-        uint16_t crc_calc = crc16(rx_buf_.data(), 27);
+        // 两种帧布局(固件改过), 用帧尾是否为 0D 0A 区分:
+        //   新: 5A A5 | seq | t_us(4) | q(16) | ref | flags | CRC16 | 0D 0A
+        //       q=[7:23]  ref=[23]  flags=[24]  crc=[25:27] over [:25]
+        //   旧: 5A A5 | 0x1018 | seq | t_us(4) | q(16) | ref | flags | CRC16
+        //       q=[9:25]  ref=[25]  flags=[26]  crc=[27:29] over [:27]
+        const bool is_new = (rx_buf_[27] == 0x0D && rx_buf_[28] == 0x0A);
+        const size_t body_len = is_new ? 25 : 27;
+        const size_t crc_off = is_new ? 25 : 27;
+        uint16_t crc_rx = static_cast<uint16_t>(rx_buf_[crc_off] | (rx_buf_[crc_off + 1] << 8));
+        uint16_t crc_calc = crc16(rx_buf_.data(), body_len);
         if (crc_rx != crc_calc) {
             bad_crc_++;
             rx_buf_.erase(rx_buf_.begin());
             continue;
         }
 
-        // 解析四元数: offset 9~24 (4 个 float32 小端)
+        // 解析四元数
+        const size_t q_off = is_new ? 7 : 9;
         float fw, fx, fy, fz;
-        std::memcpy(&fw, &rx_buf_[9], 4);
-        std::memcpy(&fx, &rx_buf_[13], 4);
-        std::memcpy(&fy, &rx_buf_[17], 4);
-        std::memcpy(&fz, &rx_buf_[21], 4);
-        uint8_t ref_id = rx_buf_[25];
-        uint8_t flags = rx_buf_[26];
+        std::memcpy(&fw, &rx_buf_[q_off], 4);
+        std::memcpy(&fx, &rx_buf_[q_off + 4], 4);
+        std::memcpy(&fy, &rx_buf_[q_off + 8], 4);
+        std::memcpy(&fz, &rx_buf_[q_off + 12], 4);
+        uint8_t ref_id = rx_buf_[is_new ? 23 : 25];
+        uint8_t flags = rx_buf_[is_new ? 24 : 26];
 
         bool finite = std::isfinite(fw) && std::isfinite(fx) &&
                       std::isfinite(fy) && std::isfinite(fz);

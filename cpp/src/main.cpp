@@ -5,6 +5,7 @@
 
 #include "common.h"
 #include "camera.h"
+#include "stream.h"
 #include "detector.h"
 #include "solve_pnp.h"
 #include "tracker.h"
@@ -40,6 +41,7 @@ struct AppConfig {
     std::string extrinsic_json = "src/Camera/camera_imu_extrinsic.json";
 
     bool show = false;  // Jetson 上无显示时设为 false
+    int stream_port = 0;  // >0 时启动 HTTP MJPEG 推流
     int max_frames = 0; // 0 = 无限
 };
 
@@ -167,6 +169,7 @@ int main(int argc, char** argv) {
         else if (a == "--engine" && i + 1 < argc) cfg.engine_path = argv[++i];
         else if (a == "--onnx" && i + 1 < argc) cfg.onnx_path = argv[++i];
         else if (a == "--max-frames" && i + 1 < argc) cfg.max_frames = std::atoi(argv[++i]);
+        else if (a == "--stream" && i + 1 < argc) cfg.stream_port = std::atoi(argv[++i]);
     }
 
     // 1. 加载内参
@@ -221,6 +224,16 @@ int main(int argc, char** argv) {
 
     std::fprintf(stderr, "[init] 视觉管线就绪\n");
 
+    // 6.5 HTTP MJPEG 推流(可选)
+    StreamServer stream;
+    if (cfg.stream_port > 0) {
+        if (stream.start(cfg.stream_port)) {
+            std::fprintf(stderr, "[stream] http://0.0.0.0:%d/  (/stream)\n", cfg.stream_port);
+        } else {
+            std::fprintf(stderr, "[stream] 启动失败: 端口 %d 可能被占\n", cfg.stream_port);
+        }
+    }
+
     // 7. 主循环
     double program_start = monotonic_seconds();
     cv::Mat frame;
@@ -244,9 +257,11 @@ int main(int argc, char** argv) {
         Mat3 rot_to_ref;
         Vec3 trans_to_ref;
         bool use_ref = false;
-        if (imu_ok && imu.is_fresh(cfg.imu_fresh_max_age)) {
+        if (imu_ok) {
+            // 注意: read_quaternion() 内部才会 poll() 串口。
+            // 不能先判 is_fresh 再调用, 否则第一帧永远不 poll -> 永远 STALE。
             auto qf = imu.read_quaternion();
-            if (qf.valid) {
+            if (qf.valid && imu.is_fresh(cfg.imu_fresh_max_age)) {
                 latest_quat = qf.q;
                 has_quat = true;
                 if (imu.ref_id_changed()) {
@@ -310,6 +325,9 @@ int main(int argc, char** argv) {
             }
         }
 
+        // HTTP 推流(可选): 推当前这帧
+        if (stream.running()) stream.publish(frame);
+
         // 显示(可选)
         if (cfg.show) {
             cv::imshow("armor vision", frame);
@@ -332,6 +350,7 @@ int main(int argc, char** argv) {
         if (cfg.max_frames > 0 && frames_done >= cfg.max_frames) break;
     }
 
+    stream.close();
     std::fprintf(stderr, "\n[exit] 视觉程序结束\n");
     return 0;
 }

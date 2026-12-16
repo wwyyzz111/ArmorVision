@@ -141,6 +141,7 @@ set(SOURCES
     src/tracker.cpp
     src/aim.cpp
     src/camera.cpp
+    src/stream.cpp
 )
 
 set(HEADERS
@@ -151,6 +152,7 @@ set(HEADERS
     include/tracker.h
     include/aim.h
     include/camera.h
+    include/stream.h
 )
 
 add_executable(armor_vision ${SOURCES} ${HEADERS})
