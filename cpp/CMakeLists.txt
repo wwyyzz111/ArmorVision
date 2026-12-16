@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.18)
+cmake_minimum_required(VERSION 3.16)
 project(ArmorVisionCPP LANGUAGES CXX CUDA)
 
 # ============================================================================
@@ -64,6 +64,13 @@ else()
     set(TENSORRT_LIBRARIES ${TENSORRT_LIBRARIES} ${TENSORRT_PLUGIN_LIBRARIES})
 endif()
 
+# ONNX parser 是单独的库 libnvonnxparser (TRT 8.5), 必须一起链接
+find_library(TENSORRT_ONNX_LIBRARY nvonnxparser
+    PATHS /usr/lib/aarch64-linux-gnu /usr/lib/x86_64-linux-gnu /usr/local/tensorrt/lib)
+if(TENSORRT_ONNX_LIBRARY)
+    list(APPEND TENSORRT_LIBRARIES ${TENSORRT_ONNX_LIBRARY})
+endif()
+
 if(NOT TENSORRT_INCLUDE_DIRS OR NOT TENSORRT_LIBRARIES)
     message(FATAL_ERROR
         "TensorRT 未找到。请设置环境变量:\n"
@@ -73,7 +80,16 @@ if(NOT TENSORRT_INCLUDE_DIRS OR NOT TENSORRT_LIBRARIES)
 endif()
 
 # CUDA runtime (TensorRT 依赖)
-find_package(CUDAToolkit REQUIRED)
+if(CMAKE_VERSION VERSION_LESS 3.17)
+    # CMake 3.16(Jetson 自带) 没有 CUDAToolkit 模块(3.17 才有)
+    find_package(CUDA REQUIRED)
+    set(CUDART_LIBRARY ${CUDA_CUDART_LIBRARY})
+    set(CUDAToolkit_INCLUDE_DIRS ${CUDA_INCLUDE_DIRS})
+    set(CUDAToolkit_VERSION ${CUDA_VERSION_STRING})
+else()
+    find_package(CUDAToolkit REQUIRED)
+    set(CUDART_LIBRARY CUDA::cudart)
+endif()
 
 # ———— 海康 MVS SDK(可选，可加) ————
 # 默认 OFF(任何机器都能编译，用 OpenCV 兜底)。
@@ -114,7 +130,7 @@ endif()
 message(STATUS "OpenCV: ${OpenCV_VERSION}")
 message(STATUS "Eigen3: ${EIGEN3_INCLUDE_DIR}")
 message(STATUS "TensorRT: ${TENSORRT_INCLUDE_DIRS}")
-message(STATUS "CUDA: ${CUDAToolkit_VERSION}")
+message(STATUS "CUDA: ${CUDAToolkit_VERSION} (lib: ${CUDART_LIBRARY})")
 
 # ———— 源文件 ————
 set(SOURCES
@@ -151,13 +167,14 @@ target_include_directories(armor_vision PRIVATE
     ${OpenCV_INCLUDE_DIRS}
     ${EIGEN3_INCLUDE_DIR}
     ${TENSORRT_INCLUDE_DIRS}
+    ${CUDAToolkit_INCLUDE_DIRS}
 )
 
 target_link_libraries(armor_vision PRIVATE
     ${OpenCV_LIBS}
     Eigen3::Eigen
     ${TENSORRT_LIBRARIES}
-    CUDA::cudart
+    ${CUDART_LIBRARY}
     pthread
 )
 

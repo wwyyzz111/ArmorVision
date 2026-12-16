@@ -193,16 +193,16 @@ void ArmorTracker::predict(double dt) {
 
 void ArmorTracker::initialize(const Vec3& pos, double yaw) {
     double angle = yaw;
-    x_ = Vec8(
-        pos[0] - radius_ * std::cos(angle),
-        0.0,
-        pos[1] - radius_ * std::sin(angle),
-        0.0,
-        pos[2],
-        0.0,
-        angle,
-        0.0
-    );
+    // Eigen 3.3(Jetson 自带)不支持向量变参构造, 逐元素赋值
+    x_ = Vec8::Zero();
+    x_[0] = pos[0] - radius_ * std::cos(angle);
+    x_[1] = 0.0;
+    x_[2] = pos[1] - radius_ * std::sin(angle);
+    x_[3] = 0.0;
+    x_[4] = pos[2];
+    x_[5] = 0.0;
+    x_[6] = angle;
+    x_[7] = 0.0;
     P_ = initial_covariance();
 
     plate_dz_.fill(0.0);

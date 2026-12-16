@@ -121,7 +121,9 @@ bool ImuReceiver::open(const std::string& port, int baud) {
         case 921600: speed = B921600; break;
         case 460800: speed = B460800; break;
         case 115200: speed = B115200; break;
+#ifdef B256000
         case 256000: speed = B256000; break;
+#endif
         case 230400: speed = B230400; break;
         default: speed = B921600; break;
     }

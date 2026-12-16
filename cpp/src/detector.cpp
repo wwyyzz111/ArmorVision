@@ -9,6 +9,7 @@
 #include <opencv2/imgproc.hpp>
 #include <cuda_runtime.h>
 #include <NvInfer.h>
+#include <NvOnnxParser.h>
 #include <fstream>
 #include <algorithm>
 #include <cmath>
@@ -27,6 +28,8 @@ public:
     }
 };
 static TrtLogger g_logger;
+
+Detector::Detector() = default;
 
 Detector::~Detector() {
     if (input_buf_) cudaFree(input_buf_);
@@ -63,7 +66,8 @@ bool Detector::build_engine_from_onnx(const std::string& onnx_path, const std::s
     if (!builder) return false;
     const auto explicit_batch = 1U << static_cast<uint32_t>(NetworkDefinitionCreationFlag::kEXPLICIT_BATCH);
     auto network = std::unique_ptr<INetworkDefinition>(builder->createNetworkV2(explicit_batch));
-    auto parser = std::unique_ptr<IParser>(createParser(*network, g_logger));
+    auto parser = std::unique_ptr<nvonnxparser::IParser>(
+        nvonnxparser::createParser(*network, g_logger));
 
     if (!parser->parseFromFile(onnx_path.c_str(), 1)) {
         std::fprintf(stderr, "[TRT] ONNX 解析失败\n");

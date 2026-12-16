@@ -73,7 +73,9 @@ static bool load_intrinsics(const std::string& path, Mat3& K, std::array<double,
     // 极简解析: 找 "camera_matrix" 后面的 [[...],[...],[...]]
     size_t pos = json.find("camera_matrix");
     if (pos == std::string::npos) return false;
-    pos = json.find("[[", pos);
+    // JSON 里常见 "camera_matrix": [\n    [a,b,c], ...] 这种带换行的写法,
+    // 所以只找第一个 '[' (原来的 "[[" 假设没有空白, 会加载失败)
+    pos = json.find("[", pos);
     if (pos == std::string::npos) return false;
 
     double vals[9];

@@ -38,7 +38,7 @@ public:
         int num_keypoints = 4;   // YOLO Pose 输出每目标 4 个关键点
     };
 
-    Detector() = default;
+    Detector();
     ~Detector();
 
     // 初始化(加载 engine 或从 onnx build)。成功返回 true。
