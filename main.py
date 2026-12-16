@@ -60,6 +60,7 @@
 """
 
 import math
+import os
 import json
 import queue
 import threading
@@ -323,6 +324,11 @@ INVERSE_CAMERA_MATRIX = np.linalg.inv(CAMERA_MATRIX)
 #
 # 相机与 IMU 芯片之间的手眼外参由标定文件提供, 不使用名义轴映射代替实测值。
 USE_IMU_COMPENSATION = True      # 是否启用 IMU 云台转动补偿
+
+# ── 调试开关: 是否往主控发角度帧(视觉->主控 15 字节命令) ──
+# 默认开。设环境变量 VISION_TX=0 可临时关闭(只收不发)。
+# 关掉时检测/追踪/EKF 照常, 只是不发串口命令, 用于排查 TX 是否影响 IMU 接收。
+SERIAL_TX_ENABLED = os.environ.get("VISION_TX", "1") != "0"
 IMU_FRESH_MAX_AGE_S = 0.1        # 姿态过期时暂停观测和投影, 不切换滤波坐标系
 
 # p_chip = R_CAM2CHIP @ p_camera_cv + T_CAM2CHIP; translation is meters.
@@ -2171,6 +2177,7 @@ def run(
     use_refine=True,
     show=True,
     max_frames=None,
+    stream_port=0,
 ):
     """
     一行跑起来: 打开海康相机 -> 识别 -> PnP -> 滤波 -> 显示窗口
@@ -2194,6 +2201,18 @@ def run(
     fire_arbiter = FireArbiter()
     print("[init] YOLO 就绪, 等待相机画面", flush=True)
     print("[SERIAL TX] angle frame enabled; fire 电平由瞄准裁决决定", flush=True)
+
+    # ---- HTTP MJPEG 推流(可选) ----
+    # 相机是独占的, 所以推流必须在本进程里做; 推的是**画完 HUD/框**的帧,
+    # 这样远程看得到全部调试信息, 不只是原始画面。
+    stream = None
+    if stream_port:
+        try:
+            from stream_server import StreamServer
+            stream = StreamServer(port=int(stream_port)).start()
+        except Exception as exc:
+            print("[stream] 启动失败:", exc, flush=True)
+            stream = None
 
     camera_thread = threading.Thread(
         target=camera_worker,
@@ -2271,15 +2290,22 @@ def run(
                     should_fire = fire_decision(aim, yaw_delta, pitch_delta)
                     fire = fire_arbiter.update(should_fire)
                     timestamp_ms = max(0, int((timestamp - program_start) * 1000.0))
-                    sent = vision.imu.send_angle_delta(
-                        yaw_delta, pitch_delta, timestamp_ms, fire=fire
-                    )
-                    angle_tx_status = (
-                        "TX yaw %+6.2f pitch %+6.2f deg t=%dms fire=%d"
-                        % (math.degrees(yaw_delta), math.degrees(pitch_delta),
-                           timestamp_ms, 1 if fire else 0)
-                        if sent else "TX ERROR"
-                    )
+                    sent = False
+                    if SERIAL_TX_ENABLED:
+                        sent = vision.imu.send_angle_delta(
+                            yaw_delta, pitch_delta, timestamp_ms, fire=fire
+                        )
+                    if not SERIAL_TX_ENABLED:
+                        angle_tx_status = (
+                            "TX disabled  (would send yaw %+6.2f pitch %+6.2f deg fire=%d)"
+                            % (math.degrees(yaw_delta), math.degrees(pitch_delta),
+                               1 if fire else 0))
+                    else:
+                        angle_tx_status = (
+                            "TX yaw %+6.2f pitch %+6.2f deg t=%dms fire=%d"
+                            % (math.degrees(yaw_delta), math.degrees(pitch_delta),
+                               timestamp_ms, 1 if fire else 0)
+                            if sent else "TX ERROR")
 
             lines = []
             for order, item in enumerate(result.items):
@@ -2355,8 +2381,11 @@ def run(
                 frame_count = 0
                 fps_time = cv2.getTickCount()
 
-            if show:
+            if show or stream is not None:
                 draw_hud(frame, lines)
+            if stream is not None:
+                stream.publish(frame)
+            if show:
                 cv2.imshow(WINDOW_NAME, frame)
 
             if max_frames is not None and frames_done >= max_frames:
@@ -2374,6 +2403,8 @@ def run(
 
         if show:
             cv2.destroyAllWindows()
+        if stream is not None:
+            stream.close()
 
 
 # 兼容旧习惯: 以前是 python test.py 直接跑
@@ -2381,4 +2412,11 @@ main = run
 
 
 if __name__ == "__main__":
-    run()
+    import sys as _sys
+    _stream = 0
+    for _i, _a in enumerate(_sys.argv):
+        if _a == "--stream" and _i + 1 < len(_sys.argv):
+            _stream = int(_sys.argv[_i + 1])
+        elif _a.startswith("--stream="):
+            _stream = int(_a.split("=", 1)[1])
+    run(stream_port=_stream)
