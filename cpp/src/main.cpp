@@ -341,9 +341,10 @@ int main(int argc, char** argv) {
             fps_value = frame_count / (now - fps_time);
             frame_count = 0;
             fps_time = now;
-            std::fprintf(stderr, "\r[FPS] %.1f  imu=%s  frames=%d",
+            std::fprintf(stderr, "\r[FPS] %.1f  imu=%s good=%llu bad=%llu  frames=%d",
                          fps_value, imu_ok && imu.is_fresh(cfg.imu_fresh_max_age) ? "LIVE" : "STALE",
-                         frames_done);
+                         (unsigned long long)imu.good_frames(),
+                         (unsigned long long)imu.bad_crc(), frames_done);
             std::fflush(stderr);
         }
 

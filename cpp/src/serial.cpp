@@ -116,6 +116,10 @@ bool ImuReceiver::open(const std::string& port, int baud) {
         return false;
     }
 
+    // 和 pyserial 一样用 raw 模式: 必须关掉 ICRNL/INLCR/IGNCR/ISTRIP/INPCK/OPOST 等,
+    // 否则输入里的 0x0D 会被翻译成 0x0A, 新帧布局尾部 0D 0A 被破坏, CRC 全失败。
+    cfmakeraw(&tio);
+
     speed_t speed;
     switch (baud) {
         case 921600: speed = B921600; break;
