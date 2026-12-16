@@ -32,9 +32,9 @@ using namespace armor;
 // ———— 配置(可被 config/params.json 覆盖) ————
 struct AppConfig {
     std::string serial_port = "/dev/ttyCH9344USB0";  // Jetson 上 CH347 对应设备
-    int serial_baud = 921600;
+    int serial_baud = 460800;
     bool use_imu = true;
-    double imu_fresh_max_age = 0.25;  // 放宽到 0.25s, 容忍串口短暂断档
+    double imu_fresh_max_age = 0.10;  // 对齐 Python IMU_FRESH_MAX_AGE_S=0.1, 过期即暂停观测避免飘
 
     std::string engine_path = "best.engine";
     std::string onnx_path = "best.onnx";
@@ -121,7 +121,9 @@ static bool load_extrinsic(const std::string& path, Mat3& R, Vec3& t) {
 
     size_t pos = json.find("R_camera_to_gimbal");
     if (pos == std::string::npos) return false;
-    pos = json.find("[[", pos);
+    // JSON 里 R 数组带换行缩进(和 camera_matrix 一样), 只找第一个 '['
+    // (原来的 "[[" 假设两个括号紧挨, 会加载失败 -> has_extrinsic=false -> 不出 track)
+    pos = json.find("[", pos);
     if (pos == std::string::npos) return false;
 
     double vals[9];
@@ -258,6 +260,7 @@ int main(int argc, char** argv) {
         Mat3 rot_to_ref;
         Vec3 trans_to_ref;
         bool use_ref = false;
+        bool imu_ready = !cfg.use_imu;   // 无 IMU 模式恒为"就绪"
         if (imu_ok) {
             // 注意: read_quaternion() 内部才会 poll() 串口。
             // 不能先判 is_fresh 再调用, 否则第一帧永远不 poll -> 永远 STALE。
@@ -265,8 +268,12 @@ int main(int argc, char** argv) {
             if (qf.valid && imu.is_fresh(cfg.imu_fresh_max_age)) {
                 latest_quat = qf.q;
                 has_quat = true;
+                imu_ready = true;
                 if (imu.ref_id_changed()) {
-                    std::fprintf(stderr, "[IMU] 姿态参考重建, yaw 零点已变\n");
+                    // 对齐 Python: ref_id 变化 = 姿态参考重建, yaw 零点已变,
+                    // 旧的历史状态全部失效, 必须重置整车 tracker, 否则模型整体偏移/追不上。
+                    std::fprintf(stderr, "[IMU] 姿态参考重建, yaw 零点已变 -> 重置 tracker\n");
+                    tracker.reset();
                 }
                 if (has_extrinsic) {
                     imu_transform_to_ref(qf.q, R_cam2chip, t_cam2chip, rot_to_ref, trans_to_ref);
@@ -287,12 +294,17 @@ int main(int argc, char** argv) {
             if (use_ref) {
                 ok = build_detection(std::vector<cv::Point2f>(d.corners.begin(), d.corners.end()),
                                      &rot_to_ref, &trans_to_ref, det);
-            } else {
+            } else if (!cfg.use_imu) {
+                // 无 IMU 模式: 用相机系坐标(has_ref=false)
                 ok = build_detection(std::vector<cv::Point2f>(d.corners.begin(), d.corners.end()),
                                      nullptr, nullptr, det);
+            } else {
+                // 关键对齐 Python: IMU 存在但 stale 时, 不把相机系坐标喂给参考系 EKF
+                // (两套坐标系混用会整体偏移/追不上)。此时跳过该帧检测, 只做预测。
+                ok = false;
             }
             det_ok.push_back(ok);
-            if (ok) detections.push_back(det);
+            if (ok && imu_ready) detections.push_back(det);
         }
 
         // EKF 更新
