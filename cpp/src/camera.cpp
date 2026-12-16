@@ -9,6 +9,7 @@
 // ============================================================================
 
 #include "camera.h"
+#include "serial.h"
 
 #include <opencv2/videoio.hpp>
 #include <cstdio>

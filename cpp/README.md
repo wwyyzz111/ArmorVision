@@ -16,7 +16,8 @@ ArmorVision_CPP/
 │   ├── solve_pnp.h         # PnP 解算
 │   ├── tracker.h           # 8维 EKF 跟踪器
 │   ├── aim.h               # 瞄准/开火裁决
-│   └── camera.h            # 相机取流
+│   ├── camera.h            # 相机取流
+│   └── stream.h            # HTTP MJPEG 推流
 └── src/
     ├── main.cpp            # 主循环
     ├── serial.cpp
@@ -24,7 +25,8 @@ ArmorVision_CPP/
     ├── solve_pnp.cpp
     ├── tracker.cpp
     ├── aim.cpp
-    └── camera.cpp
+    ├── camera.cpp
+    └── stream.cpp
 ```
 
 ## 与 Python 的对应关系
@@ -38,6 +40,7 @@ ArmorVision_CPP/
 | `tracker.cpp` | main.py `ArmorTracker`（8维EKF+慢变量学习） |
 | `aim.cpp` | main.py `aim_from_result`/`fire_decision`/`FireArbiter`/`angle_delta_from_imu_reference`/`imu_transform_to_ref` |
 | `camera.cpp` | HikCamera.py（海康取流） |
+| `stream.cpp` | stream_server.py（HTTP MJPEG 推流） |
 | `main.cpp` | main.py `run()` 主循环 |
 
 ## 依赖
@@ -80,20 +83,23 @@ export TRT_LIBPATH=/usr/lib/aarch64-linux-gnu
 
 程序逻辑：**优先加载 `.engine`，加载失败自动从 `.onnx` build**（见 `detector.cpp`）。
 
+队友实测推荐用 **Ultralytics 导出的 `best_py_768.engine`**（配合通道主序解析，见 detector.cpp 的 postprocess）。
+
 ## 运行
 
 ```bash
 cd build/bin
 # 需要把 best.onnx / best.engine、内参/外参 json 放到可执行文件能找到的路径
-./armor_vision --port /dev/ttyCH9344USB0 --baud 921600
+./armor_vision --port /dev/ttyTHS0 --baud 921600 --show --stream 8080
 ```
 
 参数：
-- `--port` 串口设备
+- `--port` 串口设备（Jetson 板载 UART `/dev/ttyTHS0`，CH347 USB `/dev/ttyCH9344USB0`）
 - `--baud` 波特率（默认 921600）
 - `--no-imu` 关闭 IMU
 - `--engine` / `--onnx` 模型路径
 - `--show` 显示画面（需要 GUI）
+- `--stream 8080` 启动 HTTP MJPEG 推流（浏览器打开 `http://<jetson-ip>:8080/`）
 - `--max-frames N` 跑 N 帧后退出
 
 ## 相机（海康 MV-CS016-10UC）
@@ -103,23 +109,12 @@ cd build/bin
 MVS SDK 是**可选（可加）依赖**：
 
 - **不装 SDK（默认）**：用 OpenCV VideoCapture 兜底，任何机器都能编译，适合无相机环境跑通管线。
-- **装了 SDK**：编译时加 `-DHAVE_MVS_SDK=ON`，用海康官方 SDK 完整控制（曝光/增益/gamma/分辨率/帧率/取流）。
-
-启用 MVS SDK：
-
-```bash
-cmake .. -DHAVE_MVS_SDK=ON -DMVS_SDK_DIR=/path/to/MVS
-```
-
-`MVS_SDK_DIR` 指向 MVS 安装目录（含 `Development/Includes/MvCameraControl.h` 和 `lib/` 的那一层），也可用环境变量 `MVS_SDK_DIR`。
-
-> 注意：Jetson 是 aarch64 Linux，需要海康提供 **Linux arm64 版 MVS SDK**。如果海康没提供 arm64 版（很多工业相机 SDK 只支持 x86 Linux），则 Jetson 上只能用 OpenCV 兜底（V4L2/UVC，USB3.0 相机通常能当 UVC 设备用），或在 x86 工控机上跑。
+- **装了 SDK**：编译时加 `-DHAVE_MVS_SDK=ON`，用海康官方 SDK 完整控制（曝光/增益/gamma/分辨率/帧率/取流）。SDK 装在 `/opt/MVS` 时无需指定路径。
 
 ## 串口设备名（Jetson）
 
-CH347 在 Jetson 上的设备节点通常是：
-- `/dev/ttyCH9344USB0`（A 口，数据口）
-- `/dev/ttyCH9344USB1`（B 口）
+- `/dev/ttyTHS0`：Jetson 板载 UART（队友实测此口 @921600 能收到 `5A A5` 帧）
+- `/dev/ttyCH9344USB0`：CH347 USB 转串口 A 口
 
 用 `ls /dev/tty*` 确认，或 `dmesg | grep tty` 看插入后生成的节点。
 
@@ -127,10 +122,9 @@ CH347 在 Jetson 上的设备节点通常是：
 
 - 编译已开 `-O3 -march=native -ffast-math -funroll-loops`（x86 上还会启用 AVX2，Jetson 上启用 NEON）。
 - TensorRT 用 FP16（Jetson Orin 上比 FP32 快约 2 倍）。
-- PnP 枚举朝向表在启动时预计算（对应 Python 的 `_build_yaw_poses` 一次性预计算），运行时每帧只做向量乘。
+- PnP 枚举朝向表在启动时预计算，运行时每帧只做向量乘。
 - EKF 全程 Eigen 静态矩阵（8x8），无动态分配。
 
 ## 尚未完成 / 需在目标机补全
 
-1. **检测后处理的输出格式**：需根据你的 `best.onnx` 实际输出 tensor 布局微调 `postprocess()`（当前假设 `[N, 6+4*3]` = xywh+conf+kpts）。
-3. **角点细化（refine_corners）**：Python 里的数字二值化角点细化逻辑尚未移植，当前直接用 YOLO Pose 输出的角点。如需更高精度可后续补。
+1. **角点细化（refine_corners）**：Python 里的数字二值化角点细化逻辑尚未移植，当前直接用 YOLO Pose 输出的角点。如需更高精度可后续补。

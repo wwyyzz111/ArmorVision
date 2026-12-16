@@ -209,13 +209,21 @@ PnPSolution solve_armor(const std::vector<cv::Point2f>& image_points) {
         img_cv.at<cv::Vec2d>(i, 0) = cv::Vec2d(image_points[i].x, image_points[i].y);
     }
     cv::Mat rvec, tvec;
+    // Eigen Mat3 -> cv::Mat(cv::Rodrigues / solvePnP 只接受 cv 类型)
+    cv::Mat R_cv(3, 3, CV_64F);
+    for (int r = 0; r < 3; ++r)
+        for (int c = 0; c < 3; ++c) R_cv.at<double>(r, c) = R_best(r, c);
     cv::Mat rvec_init;
-    cv::Rodrigues(R_best, rvec_init);
+    cv::Rodrigues(R_cv, rvec_init);
     cv::Mat tvec_init(3, 1, CV_64F);
     for (int i = 0; i < 3; ++i) tvec_init.at<double>(i, 0) = t_best[i];
 
+    // cv::solvePnP 没有"单独传初值"的重载: 初值塞进 rvec/tvec 本身,
+    // 并置 useExtrinsicGuess=true。
+    rvec = rvec_init.clone();
+    tvec = tvec_init.clone();
     bool ok = cv::solvePnP(obj_cv, img_cv, K_cv, D_cv, rvec, tvec,
-                           rvec_init, tvec_init, true, cv::SOLVEPNP_ITERATIVE);
+                           true, cv::SOLVEPNP_ITERATIVE);
     double refined_error = best_error;
     Mat3 R_refined = R_best;
     Vec3 t_refined = t_best;

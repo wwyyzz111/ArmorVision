@@ -9,6 +9,7 @@
 #include <opencv2/imgproc.hpp>
 #include <cuda_runtime.h>
 #include <NvInfer.h>
+#include <NvOnnxParser.h>
 #include <fstream>
 #include <algorithm>
 #include <cmath>
@@ -27,6 +28,8 @@ public:
     }
 };
 static TrtLogger g_logger;
+
+Detector::Detector() = default;
 
 Detector::~Detector() {
     if (input_buf_) cudaFree(input_buf_);
@@ -63,7 +66,8 @@ bool Detector::build_engine_from_onnx(const std::string& onnx_path, const std::s
     if (!builder) return false;
     const auto explicit_batch = 1U << static_cast<uint32_t>(NetworkDefinitionCreationFlag::kEXPLICIT_BATCH);
     auto network = std::unique_ptr<INetworkDefinition>(builder->createNetworkV2(explicit_batch));
-    auto parser = std::unique_ptr<IParser>(createParser(*network, g_logger));
+    auto parser = std::unique_ptr<nvonnxparser::IParser>(
+        nvonnxparser::createParser(*network, g_logger));
 
     if (!parser->parseFromFile(onnx_path.c_str(), 1)) {
         std::fprintf(stderr, "[TRT] ONNX 解析失败\n");
@@ -187,59 +191,85 @@ void Detector::preprocess(const cv::Mat& bgr, float& scale, float& pad_x, float&
 
 std::vector<BoxWithCorners> Detector::postprocess(float scale, float pad_x, float pad_y) {
     std::vector<BoxWithCorners> results;
-    // YOLO Pose 输出: [1, N, 4+1+num_keypoints*3] 其中每个关键点 (x, y, conf)
-    // 这里假设单输出 tensor，layout [N, 6 + kpt*3] (xywh + cls_conf + kpts)
-    int kpt = cfg_.num_keypoints;
-    int dim = 6 + kpt * 3;  // xywh(4) + conf(1) + [x,y,conf]*kpt
 
-    // output_h_ 是拼接后的所有输出；单输出时 num_outputs_ == 1
-    if (num_outputs_ == 1 && output_dims_.size() == 1) {
-        int N = output_dims_[0] / dim;
-        const float* out = output_host_.data();
+    // Ultralytics YOLO pose 导出张量布局(实测): [1, C, N]
+    //   C = 4(xywh) + 1(class conf) + num_keypoints*3(x, y, conf)
+    //   N = anchors (768: 96^2 + 48^2 + 24^2 = 12096)
+    // 通道主序: 第 c 个通道的第 i 个 anchor 在 out[c * N + i]。
+    // 导出图里已经带 sigmoid / dfl 解码, 分数在 [0,1], 坐标是 768 输入图的像素。
+    const int kpt = cfg_.num_keypoints;
+    const int C = 5 + kpt * 3;
+    if (num_outputs_ != 1 || output_dims_.size() != 1) return results;
+    const int total = output_dims_[0];
+    if (C <= 0 || total % C != 0) return results;
+    const int N = total / C;
+    const float* out = output_host_.data();
 
-        struct Cand { float conf; int idx; };
-        std::vector<Cand> cands;
-        for (int i = 0; i < N; ++i) {
-            float obj_conf = out[i * dim + 4];
-            if (obj_conf < cfg_.confidence) continue;
-            cands.push_back({obj_conf, i});
+    // 1) 置信度过滤
+    struct Cand { float conf; int idx; };
+    std::vector<Cand> cands;
+    cands.reserve(512);
+    for (int i = 0; i < N; ++i) {
+        const float conf = out[4 * N + i];
+        if (std::isfinite(conf) && conf >= cfg_.confidence)
+            cands.push_back({conf, i});
+    }
+    std::sort(cands.begin(), cands.end(),
+              [](const Cand& a, const Cand& b) { return a.conf > b.conf; });
+
+    // 2) 反 letterbox 到原图坐标 + NMS
+    struct Box { float x0, y0, x1, y1, conf; int idx; };
+    std::vector<Box> kept;
+    for (const Cand& cd : cands) {
+        const int i = cd.idx;
+        const float cx = out[0 * N + i], cy = out[1 * N + i];
+        const float w = out[2 * N + i], h = out[3 * N + i];
+        if (!std::isfinite(cx) || !std::isfinite(cy) ||
+            !std::isfinite(w) || !std::isfinite(h)) continue;
+        Box b;
+        b.x0 = (cx - w * 0.5f - pad_x) / scale;
+        b.y0 = (cy - h * 0.5f - pad_y) / scale;
+        b.x1 = (cx + w * 0.5f - pad_x) / scale;
+        b.y1 = (cy + h * 0.5f - pad_y) / scale;
+        b.conf = cd.conf;
+        b.idx = i;
+        if (b.x1 <= b.x0 || b.y1 <= b.y0) continue;
+
+        bool keep = true;
+        for (const Box& k : kept) {
+            const float ix0 = std::max(b.x0, k.x0), iy0 = std::max(b.y0, k.y0);
+            const float ix1 = std::min(b.x1, k.x1), iy1 = std::min(b.y1, k.y1);
+            if (ix1 <= ix0 || iy1 <= iy0) continue;
+            const float inter = (ix1 - ix0) * (iy1 - iy0);
+            const float a = (b.x1 - b.x0) * (b.y1 - b.y0);
+            const float c = (k.x1 - k.x0) * (k.y1 - k.y0);
+            const float iou = inter / std::max(1e-6f, a + c - inter);
+            if (iou > 0.45f) { keep = false; break; }
         }
-        // 按置信度排序取前 max_targets
-        std::sort(cands.begin(), cands.end(),
-                  [](const Cand& a, const Cand& b) { return a.conf > b.conf; });
-        if (cands.size() > static_cast<size_t>(cfg_.max_targets))
-            cands.resize(cfg_.max_targets);
+        if (!keep) continue;
+        kept.push_back(b);
+        if (kept.size() >= static_cast<size_t>(cfg_.max_targets)) break;
+    }
 
-        for (auto& cd : cands) {
-            const float* row = out + cd.idx * dim;
-            float cx = row[0], cy = row[1], w = row[2], h = row[3];
-
-            // 还原到原图坐标
-            float x0 = (cx - w / 2 - pad_x) / scale;
-            float y0 = (cy - h / 2 - pad_y) / scale;
-            float x1 = (cx + w / 2 - pad_x) / scale;
-            float y1 = (cy + h / 2 - pad_y) / scale;
-
-            BoxWithCorners bc;
-            bc.box = {x0, y0, x1, y1};
-
-            std::vector<cv::Point2f> pts;
-            pts.reserve(kpt);
-            bool ok = true;
-            for (int k = 0; k < kpt; ++k) {
-                float px = row[6 + k * 3 + 0];
-                float py = row[6 + k * 3 + 1];
-                float pc = row[6 + k * 3 + 2];
-                (void)pc;
-                if (!std::isfinite(px) || !std::isfinite(py)) { ok = false; break; }
-                pts.emplace_back((px - pad_x) / scale, (py - pad_y) / scale);
-            }
-            if (!ok || pts.size() != 4) continue;
-
-            order_corners(pts);
-            std::copy(pts.begin(), pts.end(), bc.corners.begin());
-            results.push_back(bc);
+    // 3) 关键点
+    for (const Box& b : kept) {
+        BoxWithCorners bc;
+        bc.box = {b.x0, b.y0, b.x1, b.y1};
+        std::vector<cv::Point2f> pts;
+        pts.reserve(kpt);
+        bool ok = true;
+        for (int k = 0; k < kpt; ++k) {
+            const float px = out[(5 + k * 3 + 0) * N + b.idx];
+            const float py = out[(5 + k * 3 + 1) * N + b.idx];
+            const float pc = out[(5 + k * 3 + 2) * N + b.idx];
+            (void)pc;
+            if (!std::isfinite(px) || !std::isfinite(py)) { ok = false; break; }
+            pts.emplace_back((px - pad_x) / scale, (py - pad_y) / scale);
         }
+        if (!ok || static_cast<int>(pts.size()) != 4) continue;
+        order_corners(pts);
+        std::copy(pts.begin(), pts.end(), bc.corners.begin());
+        results.push_back(bc);
     }
     return results;
 }
