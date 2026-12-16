@@ -26,7 +26,11 @@ import time
 import numpy as np
 
 # ————————————— 串口参数(与主控固件一致) —————————————
-SERIAL_PORT = "COM10"
+import os
+SERIAL_PORT = os.environ.get("IMU_PORT") or (
+    "COM10" if os.name == "nt" else "/dev/ttyTHS0")
+# 换机器/换口: 设环境变量 IMU_PORT 即可, 不用改文件。
+# Jetson: /dev/ttyTHS0 @921600 实测有 5A A5 帧; Windows: CH347 A 口 = COM10。
 # 注意: 实测 IMU 固件实际波特率是 921600(CH347 双串口, 数据走 A 口=COM10),
 # 不是协议文档里写的 460800。460800 下解出来全是乱码(无 5A A5 帧头)。
 SERIAL_BAUD = 921600
@@ -161,14 +165,24 @@ class ImuReceiver:
             if len(self._rx_buf) < _FRAME_LEN:
                 return
             frame = bytes(self._rx_buf[:_FRAME_LEN])
-            if crc16(frame[:27]) != int.from_bytes(frame[27:29], "little"):
+            # 两套布局(固件改过帧格式), 用尾部 0D 0A 区分:
+            #   新: 5A A5 | seq | t_us(4) | q(16) | ref_id | flags | CRC16 | 0D 0A
+            #       seq=[2] t_us=[3:7] q=[7:23] ref=[23] flags=[24] crc=[25:27] over [:25]
+            #   旧: 5A A5 | 0x1018 | seq | t_us(4) | q(16) | ref_id | flags | CRC16
+            #       seq=[4] t_us=[5:9] q=[9:25] ref=[25] flags=[26] crc=[27:29] over [:27]
+            if frame[27:29] == b"\x0d\x0a":
+                body, crc_off = 25, 25
+                q_off, ref_off, flags_off = 7, 23, 24
+            else:
+                body, crc_off = 27, 27
+                q_off, ref_off, flags_off = 9, 25, 26
+            if crc16(frame[:body]) != int.from_bytes(frame[crc_off:crc_off + 2], "little"):
                 self.bad_crc += 1
                 del self._rx_buf[:1]
                 continue
-            # 解析: seq=frame[4], t_us=frame[5:9], q=frame[9:25], ref_id=frame[25], flags=frame[26]
-            qw, qx, qy, qz = struct.unpack_from("<4f", frame, 9)
-            ref_id = frame[25]
-            flags = frame[26]
+            qw, qx, qy, qz = struct.unpack_from("<4f", frame, q_off)
+            ref_id = frame[ref_off]
+            flags = frame[flags_off]
             q = np.array([qw, qx, qy, qz], dtype=np.float64)
             if (flags & 0x01) and np.isfinite(q).all():
                 self._latest_quat = q
