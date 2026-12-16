@@ -34,7 +34,7 @@ struct AppConfig {
     std::string serial_port = "/dev/ttyCH9344USB0";  // Jetson 上 CH347 对应设备
     int serial_baud = 921600;
     bool use_imu = true;
-    double imu_fresh_max_age = 0.1;
+    double imu_fresh_max_age = 0.25;  // 放宽到 0.25s, 容忍串口短暂断档
 
     std::string engine_path = "best.engine";
     std::string onnx_path = "best.onnx";
