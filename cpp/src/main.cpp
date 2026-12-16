@@ -12,6 +12,7 @@
 #include "aim.h"
 #include "serial.h"
 
+#include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
 #include <opencv2/highgui.hpp>
 
@@ -337,29 +338,88 @@ int main(int argc, char** argv) {
                     cv::circle(frame, d.corners[k], 2, cv::Scalar(0, 0, 255), -1);
             }
             if (track) {
-                // EKF 的装甲板位置在 ref 系: p_ref = R * p_cam + t -> 反变换回相机系投影
-                const Plate& pl = track->plates[track->matched_id];
-                Mat3 Rt = track->rotation_to_ref.transpose();
-                Vec3 pc = Rt * (pl.t - track->translation_to_ref);
-                if (pc[2] > 1e-6) {
-                    const Intrinsics& intr = Intrinsics::instance();
-                    double u = intr.K(0, 0) * pc[0] / pc[2] + intr.K(0, 2);
-                    double v = intr.K(1, 1) * pc[1] / pc[2] + intr.K(1, 2);
-                    cv::circle(frame, cv::Point(cvRound(u), cvRound(v)), 6,
-                               cv::Scalar(0, 255, 255), 2);
+                // ===== 和 Python draw_model / draw_plate 一致 =====
+                // 把 EKF 推出的四块装甲板都投回图像(浅紫折线 + 中心实心点),
+                // 轴变换与 Python 完全一样:
+                //   1) p_cam = R_to_ref^T * (p_ref - t_to_ref)
+                //   2) to_camera_rotation: 行重排 [1,2,0]; to_camera_axis: [T1,T2,T0]
+                //   3) 4 个装甲板角点 projectPoints + 原点中心点
+                const Mat3& Rt = track->rotation_to_ref;
+                const Vec3& tt = track->translation_to_ref;
+                const Intrinsics& intr = Intrinsics::instance();
+                cv::Mat Kcv(3, 3, CV_64F), Dcv(1, 5, CV_64F);
+                for (int r = 0; r < 3; ++r)
+                    for (int c = 0; c < 3; ++c) Kcv.at<double>(r, c) = intr.K(r, c);
+                for (int i = 0; i < 5; ++i) Dcv.at<double>(0, i) = intr.D[i];
+                const auto& op = object_points();
+                cv::Mat obj(4, 1, CV_64FC3);
+                for (int i = 0; i < 4; ++i)
+                    obj.at<cv::Vec3d>(i, 0) = cv::Vec3d(op[i][0], op[i][1], op[i][2]);
+                cv::Mat zero(1, 3, CV_64F);
+                zero.at<double>(0, 0) = zero.at<double>(0, 1) = zero.at<double>(0, 2) = 0.0;
+
+                for (int p = 0; p < ARMOR_NUM; ++p) {
+                    Mat3 R = Rt.transpose() * track->plates[p].R;
+                    Vec3 T = Rt.transpose() * (track->plates[p].t - tt);
+                    Mat3 Rc;
+                    Rc.row(0) = R.row(1);
+                    Rc.row(1) = R.row(2);
+                    Rc.row(2) = R.row(0);
+                    Vec3 Tc(T[1], T[2], T[0]);
+                    if (Tc[2] <= 0.0) continue;
+                    if (!Rc.allFinite() || !Tc.allFinite()) continue;
+
+                    cv::Mat Rcv(3, 3, CV_64F);
+                    for (int r = 0; r < 3; ++r)
+                        for (int c = 0; c < 3; ++c) Rcv.at<double>(r, c) = Rc(r, c);
+                    cv::Mat rvec;
+                    cv::Rodrigues(Rcv, rvec);
+                    cv::Mat tvec(3, 1, CV_64F);
+                    for (int i = 0; i < 3; ++i) tvec.at<double>(i, 0) = Tc[i];
+
+                    std::vector<cv::Point2d> proj;
+                    cv::projectPoints(obj, rvec, tvec, Kcv, Dcv, proj);
+                    if (proj.size() != 4) continue;
+                    bool ok = true;
+                    std::vector<cv::Point> pts;
+                    pts.reserve(4);
+                    for (auto& pt : proj) {
+                        if (!std::isfinite(pt.x) || !std::isfinite(pt.y)) { ok = false; break; }
+                        pts.emplace_back(cvRound(pt.x), cvRound(pt.y));
+                    }
+                    if (!ok) continue;
+                    // 浅紫 (BGR 255,140,205), 线宽 2, AA
+                    cv::polylines(frame, std::vector<std::vector<cv::Point>>{pts},
+                                  true, cv::Scalar(255, 140, 205), 2, cv::LINE_AA);
+
+                    std::vector<cv::Point2d> cproj;
+                    cv::projectPoints(zero, rvec, tvec, Kcv, Dcv, cproj);
+                    if (!cproj.empty() && std::isfinite(cproj[0].x) && std::isfinite(cproj[0].y)) {
+                        cv::circle(frame, cv::Point(cvRound(cproj[0].x), cvRound(cproj[0].y)),
+                                   6, cv::Scalar(255, 140, 205), -1, cv::LINE_AA);
+                    }
                 }
             }
+
+            // HUD: 和 Python draw_hud 一样(黑底粗描边 + 白字, 行距 22)
             char hud[256];
-            std::snprintf(hud, sizeof(hud), "FPS %.1f  imu=%s", fps_value,
-                          imu_ok && imu.is_fresh(cfg.imu_fresh_max_age) ? "LIVE" : "STALE");
-            cv::putText(frame, hud, cv::Point(8, 20), cv::FONT_HERSHEY_SIMPLEX,
-                        0.55, cv::Scalar(0, 255, 255), 1);
+            int line_no = 0;
+            std::snprintf(hud, sizeof(hud), "FPS %.1f  imu=%s  frames=%d", fps_value,
+                          imu_ok && imu.is_fresh(cfg.imu_fresh_max_age) ? "LIVE" : "STALE",
+                          frames_done);
+            cv::putText(frame, hud, cv::Point(12, 26 + line_no * 22),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(0, 0, 0), 4, cv::LINE_AA);
+            cv::putText(frame, hud, cv::Point(12, 26 + line_no * 22),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+            line_no++;
             if (track) {
                 const Plate& pl = track->plates[track->matched_id];
                 std::snprintf(hud, sizeof(hud), "EKF id=%d  x=%.2f y=%.2f z=%.2f",
                               track->matched_id, pl.t[0], pl.t[1], pl.t[2]);
-                cv::putText(frame, hud, cv::Point(8, 40), cv::FONT_HERSHEY_SIMPLEX,
-                            0.55, cv::Scalar(0, 255, 255), 1);
+                cv::putText(frame, hud, cv::Point(12, 26 + line_no * 22),
+                            cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(0, 0, 0), 4, cv::LINE_AA);
+                cv::putText(frame, hud, cv::Point(12, 26 + line_no * 22),
+                            cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
             }
         }
 
