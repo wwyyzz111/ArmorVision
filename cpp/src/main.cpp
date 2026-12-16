@@ -325,6 +325,44 @@ int main(int argc, char** argv) {
             }
         }
 
+        // ===== 调试可视化: 检测框/角点 + EKF 预测 + HUD =====
+        {
+            for (size_t i = 0; i < dets.size(); ++i) {
+                const auto& d = dets[i];
+                cv::rectangle(frame,
+                              cv::Point(static_cast<int>(d.box[0]), static_cast<int>(d.box[1])),
+                              cv::Point(static_cast<int>(d.box[2]), static_cast<int>(d.box[3])),
+                              cv::Scalar(0, 255, 0), 1);
+                for (int k = 0; k < 4; ++k)
+                    cv::circle(frame, d.corners[k], 2, cv::Scalar(0, 0, 255), -1);
+            }
+            if (track) {
+                // EKF 的装甲板位置在 ref 系: p_ref = R * p_cam + t -> 反变换回相机系投影
+                const Plate& pl = track->plates[track->matched_id];
+                Mat3 Rt = track->rotation_to_ref.transpose();
+                Vec3 pc = Rt * (pl.t - track->translation_to_ref);
+                if (pc[2] > 1e-6) {
+                    const Intrinsics& intr = Intrinsics::instance();
+                    double u = intr.K(0, 0) * pc[0] / pc[2] + intr.K(0, 2);
+                    double v = intr.K(1, 1) * pc[1] / pc[2] + intr.K(1, 2);
+                    cv::circle(frame, cv::Point(cvRound(u), cvRound(v)), 6,
+                               cv::Scalar(0, 255, 255), 2);
+                }
+            }
+            char hud[256];
+            std::snprintf(hud, sizeof(hud), "FPS %.1f  imu=%s", fps_value,
+                          imu_ok && imu.is_fresh(cfg.imu_fresh_max_age) ? "LIVE" : "STALE");
+            cv::putText(frame, hud, cv::Point(8, 20), cv::FONT_HERSHEY_SIMPLEX,
+                        0.55, cv::Scalar(0, 255, 255), 1);
+            if (track) {
+                const Plate& pl = track->plates[track->matched_id];
+                std::snprintf(hud, sizeof(hud), "EKF id=%d  x=%.2f y=%.2f z=%.2f",
+                              track->matched_id, pl.t[0], pl.t[1], pl.t[2]);
+                cv::putText(frame, hud, cv::Point(8, 40), cv::FONT_HERSHEY_SIMPLEX,
+                            0.55, cv::Scalar(0, 255, 255), 1);
+            }
+        }
+
         // HTTP 推流(可选): 推当前这帧
         if (stream.running()) stream.publish(frame);
 
