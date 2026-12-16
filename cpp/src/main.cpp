@@ -280,17 +280,19 @@ int main(int argc, char** argv) {
 
         // PnP -> 检测列表
         std::vector<Detection> detections;
+        std::vector<bool> det_ok;   // 每块板 PnP 是否成功(给 HUD 用)
         for (auto& d : dets) {
             Detection det;
+            bool ok = false;
             if (use_ref) {
-                if (build_detection(std::vector<cv::Point2f>(d.corners.begin(), d.corners.end()),
-                                    &rot_to_ref, &trans_to_ref, det))
-                    detections.push_back(det);
+                ok = build_detection(std::vector<cv::Point2f>(d.corners.begin(), d.corners.end()),
+                                     &rot_to_ref, &trans_to_ref, det);
             } else {
-                if (build_detection(std::vector<cv::Point2f>(d.corners.begin(), d.corners.end()),
-                                    nullptr, nullptr, det))
-                    detections.push_back(det);
+                ok = build_detection(std::vector<cv::Point2f>(d.corners.begin(), d.corners.end()),
+                                     nullptr, nullptr, det);
             }
+            det_ok.push_back(ok);
+            if (ok) detections.push_back(det);
         }
 
         // EKF 更新
@@ -313,16 +315,33 @@ int main(int argc, char** argv) {
         }
 
         // 瞄准 + 开火 + 串口下发
+        std::string angle_tx_status = "TX --";
+        Aim aim_for_hud;
+        bool has_aim = false;
+        if (track) {
+            aim_for_hud = aim_from_result(*track);
+            has_aim = true;
+        }
         if (track && has_quat && imu_ok && imu.is_fresh(cfg.imu_fresh_max_age)) {
             double yaw_delta, pitch_delta;
             if (angle_delta_from_imu_reference(*track, latest_quat, -1, yaw_delta, pitch_delta)) {
-                Aim aim = aim_from_result(*track);
+                Aim aim = aim_for_hud;
                 bool should_fire = fire_decision(aim, yaw_delta, pitch_delta);
                 bool fire = fire_arbiter.update(should_fire);
                 uint32_t ts_ms = static_cast<uint32_t>(
                     std::max(0.0, (timestamp - program_start) * 1000.0));
                 bool sent = imu.send_angle_delta(yaw_delta, pitch_delta, ts_ms, fire);
-                (void)sent;
+                char txbuf[128];
+                if (sent) {
+                    std::snprintf(txbuf, sizeof(txbuf),
+                                  "TX yaw %+6.2f pitch %+6.2f deg t=%ums fire=%d",
+                                  yaw_delta * 57.29577951308232,
+                                  pitch_delta * 57.29577951308232,
+                                  ts_ms, fire ? 1 : 0);
+                    angle_tx_status = txbuf;
+                } else {
+                    angle_tx_status = "TX ERROR";
+                }
             }
         }
 
@@ -330,12 +349,28 @@ int main(int argc, char** argv) {
         {
             for (size_t i = 0; i < dets.size(); ++i) {
                 const auto& d = dets[i];
+                // Python draw_detection: 细橙框 + 红角点(带编号) + 四边形(绿=通过/黄=未通过)
                 cv::rectangle(frame,
                               cv::Point(static_cast<int>(d.box[0]), static_cast<int>(d.box[1])),
                               cv::Point(static_cast<int>(d.box[2]), static_cast<int>(d.box[3])),
-                              cv::Scalar(0, 255, 0), 1);
+                              cv::Scalar(255, 128, 0), 1, cv::LINE_AA);
+                for (int k = 0; k < 4; ++k) {
+                    cv::Point pt(static_cast<int>(d.corners[k].x),
+                                 static_cast<int>(d.corners[k].y));
+                    cv::circle(frame, pt, 3, cv::Scalar(0, 0, 255), -1, cv::LINE_AA);
+                    char num[8];
+                    std::snprintf(num, sizeof(num), "%d", k);
+                    cv::putText(frame, num, cv::Point(pt.x + 4, pt.y - 4),
+                                cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 255), 1,
+                                cv::LINE_AA);
+                }
+                std::vector<cv::Point> quad;
                 for (int k = 0; k < 4; ++k)
-                    cv::circle(frame, d.corners[k], 2, cv::Scalar(0, 0, 255), -1);
+                    quad.emplace_back(cvRound(d.corners[k].x), cvRound(d.corners[k].y));
+                bool ok = (i < det_ok.size() && det_ok[i]);
+                cv::polylines(frame, std::vector<std::vector<cv::Point>>{quad}, true,
+                              ok ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 255, 255),
+                              ok ? 2 : 1, cv::LINE_AA);
             }
             if (track) {
                 // ===== 和 Python draw_model / draw_plate 一致 =====
@@ -401,24 +436,67 @@ int main(int argc, char** argv) {
                 }
             }
 
-            // HUD: 和 Python draw_hud 一样(黑底粗描边 + 白字, 行距 22)
-            char hud[256];
-            int line_no = 0;
-            std::snprintf(hud, sizeof(hud), "FPS %.1f  imu=%s  frames=%d", fps_value,
-                          imu_ok && imu.is_fresh(cfg.imu_fresh_max_age) ? "LIVE" : "STALE",
-                          frames_done);
-            cv::putText(frame, hud, cv::Point(12, 26 + line_no * 22),
-                        cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(0, 0, 0), 4, cv::LINE_AA);
-            cv::putText(frame, hud, cv::Point(12, 26 + line_no * 22),
-                        cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
-            line_no++;
+            // HUD: 和 Python 的 lines 一致 (黑底粗描边 + 白字, 起点 (12,26), 行距 22)
+            std::vector<std::string> lines;
+            char buf[256];
+            std::string imu_status = "imu off";
+            if (imu_ok) {
+                char ib[64];
+                if (imu.is_fresh(cfg.imu_fresh_max_age))
+                    std::snprintf(ib, sizeof(ib), "imu LIVE ok:%llu",
+                                  (unsigned long long)imu.good_frames());
+                else
+                    std::snprintf(ib, sizeof(ib), "imu STALE(crcErr:%llu)",
+                                  (unsigned long long)imu.bad_crc());
+                imu_status = ib;
+            }
+            std::snprintf(buf, sizeof(buf), "FPS %5.1f  refine %s  filter %s  %s  %s",
+                          fps_value, "off", "on", "auto", imu_status.c_str());
+            lines.emplace_back(buf);
+            for (size_t i = 0; i < dets.size(); ++i) {
+                bool ok = (i < det_ok.size() && det_ok[i]);
+                std::snprintf(buf, sizeof(buf), "#%zu  pnp %s", i, ok ? "yes" : "no");
+                lines.emplace_back(buf);
+            }
             if (track) {
-                const Plate& pl = track->plates[track->matched_id];
-                std::snprintf(hud, sizeof(hud), "EKF id=%d  x=%.2f y=%.2f z=%.2f",
-                              track->matched_id, pl.t[0], pl.t[1], pl.t[2]);
-                cv::putText(frame, hud, cv::Point(12, 26 + line_no * 22),
+                const Plate& mp = track->plates[track->matched_id];
+                std::snprintf(buf, sizeof(buf),
+                              "id %d  x %+.2f y %+.2f z %+.2f  yaw %+.1f",
+                              track->matched_id, mp.t[0], mp.t[1], mp.t[2],
+                              tracker.yaw_state() * 57.29577951308232);
+                lines.emplace_back(buf);
+                {
+                    const auto& dz = tracker.plate_dz();
+                    std::snprintf(buf, sizeof(buf),
+                                  "plate dz %+.3f %+.3f %+.3f %+.3f",
+                                  dz[0], dz[1], dz[2], dz[3]);
+                    lines.emplace_back(buf);
+                }
+                {
+                    const auto& da = tracker.plate_da();
+                    std::snprintf(buf, sizeof(buf),
+                                  "plate da %+.1f %+.1f %+.1f %+.1f   r %.3f m",
+                                  da[0] * 57.29577951308232, da[1] * 57.29577951308232,
+                                  da[2] * 57.29577951308232, da[3] * 57.29577951308232,
+                                  tracker.radius());
+                    lines.emplace_back(buf);
+                }
+                if (has_aim) {
+                    std::snprintf(buf, sizeof(buf),
+                                  "aim yaw %+.2f+-%.2f  pitch %+.2f+-%.2f  %s",
+                                  aim_for_hud.yaw_deg, aim_for_hud.yaw_std_deg,
+                                  aim_for_hud.pitch_deg, aim_for_hud.pitch_std_deg,
+                                  aim_for_hud.trusted ? "trusted" : "weak");
+                    lines.emplace_back(buf);
+                }
+            }
+            lines.push_back(angle_tx_status);
+
+            for (size_t i = 0; i < lines.size(); ++i) {
+                int y = 26 + static_cast<int>(i) * 22;
+                cv::putText(frame, lines[i], cv::Point(12, y),
                             cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(0, 0, 0), 4, cv::LINE_AA);
-                cv::putText(frame, hud, cv::Point(12, 26 + line_no * 22),
+                cv::putText(frame, lines[i], cv::Point(12, y),
                             cv::FONT_HERSHEY_SIMPLEX, 0.55, cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
             }
         }

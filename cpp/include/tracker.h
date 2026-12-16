@@ -26,6 +26,7 @@ public:
     double radius() const { return radius_; }
     const std::array<double, 4>& plate_dz() const { return plate_dz_; }
     const std::array<double, 4>& plate_da() const { return plate_da_; }
+    double yaw_state() const { return x_[6]; }
 
 private:
     int armor_num_;
