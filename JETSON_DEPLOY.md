@@ -187,6 +187,17 @@ sudo bash deploy/usb3_guard.sh --armor_vision
 
 常用参数：`--port` `--baud` `--no-imu` `--engine` `--onnx` `--show` `--max-frames` `--stream PORT`
 
+### 串口调试脚本
+
+`deploy/debug_serial_tx.py`：按视觉->主控协议每 0.04s 发一个**固定帧**
+`a5 5a 00 00 00 00 00 00 00 00 00 9c 0c 0d 0a`（fire=0, yaw=0, pitch=0, t=0）。
+波特率默认 921600，可 `--baud` 覆盖；先停掉占串口的 armor_vision/main.py。
+
+```bash
+pkill -9 -f '[d]ebug_serial_tx'
+python3 deploy/debug_serial_tx.py --port /dev/ttyTHS0 --baud 921600
+```
+
 ### 推流
 
 ```

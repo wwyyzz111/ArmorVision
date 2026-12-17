@@ -37,7 +37,7 @@ static void handle_signal(int) { g_shutdown.store(true); }
 // ———— 配置(可被 config/params.json 覆盖) ————
 struct AppConfig {
     std::string serial_port = "/dev/ttyCH9344USB0";  // Jetson 上 CH347 对应设备
-    int serial_baud = 460800;
+    int serial_baud = 921600;   // C 板 IMU 串口当前波特率
     bool use_imu = true;
     double imu_fresh_max_age = 0.10;  // 对齐 Python IMU_FRESH_MAX_AGE_S=0.1, 过期即暂停观测避免飘
 
