@@ -21,6 +21,7 @@
 #include <cstdlib>
 #include <string>
 #include <atomic>
+#include <csignal>
 #include <thread>
 #include <chrono>
 #include <fstream>
@@ -28,6 +29,10 @@
 #include <cmath>
 
 using namespace armor;
+
+// SIGINT/SIGTERM 优雅退出: 让 main 循环退出 -> 析构 HikCamera 时关闭 MVS 相机
+static std::atomic<bool> g_shutdown{false};
+static void handle_signal(int) { g_shutdown.store(true); }
 
 // ———— 配置(可被 config/params.json 覆盖) ————
 struct AppConfig {
@@ -160,6 +165,8 @@ static bool load_extrinsic(const std::string& path, Mat3& R, Vec3& t) {
 }
 
 int main(int argc, char** argv) {
+    std::signal(SIGINT, handle_signal);
+    std::signal(SIGTERM, handle_signal);
     AppConfig cfg;
 
     // 简单参数解析
@@ -250,7 +257,7 @@ int main(int argc, char** argv) {
     std::array<double, 4> latest_quat{1,0,0,0};
     bool has_quat = false;
 
-    while (true) {
+    while (!g_shutdown.load()) {
         if (!camera.read(frame, timestamp) || frame.empty()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             continue;
@@ -540,6 +547,7 @@ int main(int argc, char** argv) {
     }
 
     stream.close();
-    std::fprintf(stderr, "\n[exit] 视觉程序结束\n");
+    camera.close();
+    std::fprintf(stderr, "\n[exit] 视觉程序结束%s\n", g_shutdown.load() ? " (signal)" : "");
     return 0;
 }

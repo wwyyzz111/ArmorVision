@@ -134,6 +134,12 @@ void StreamServer::encode_loop() {
             has_pending_ = false;
         }
         std::vector<uchar> jpg = encode(img);
+        {
+            static std::atomic<int> dbg{0};
+            const int dc = ++dbg;
+            if (dc <= 3 || dc % 60 == 0)
+                std::fprintf(stderr, "\n[stream-dbg] encode #%d size=%zu\n", dc, jpg.size());
+        }
         if (!jpg.empty()) {
             {
                 std::lock_guard<std::mutex> lk(frame_mtx_);
