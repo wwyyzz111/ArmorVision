@@ -100,6 +100,18 @@ bool HikCamera::open() {
     MV_CC_SetBoolValue(impl_->cam, "GammaEnable", true);
     MV_CC_SetFloatValue(impl_->cam, "Gamma", static_cast<float>(params_.gamma));
 
+    // 手动白平衡: 关掉自动, 直接设 R/G/B 增益
+    // BalanceRatio 是整数(绿色基准 1024, 上限 16376)
+    // 以下为室内灯光下相机当前的一组值, 偏色就调这三个数
+    {
+        const int wb_ratio[3] = {1458, 1024, 1957};   // Red, Green, Blue
+        MV_CC_SetEnumValue(impl_->cam, "BalanceWhiteAuto", MV_BALANCEWHITE_AUTO_OFF);
+        for (int sel = 0; sel < 3; ++sel) {
+            MV_CC_SetEnumValue(impl_->cam, "BalanceRatioSelector", sel);
+            MV_CC_SetIntValue(impl_->cam, "BalanceRatio", wb_ratio[sel]);
+        }
+    }
+
     // 4. 分辨率 -> 像素格式 -> 帧率(顺序敏感: 分辨率影响 PayloadSize)
     MV_CC_SetIntValue(impl_->cam, "Width", params_.width);
     MV_CC_SetIntValue(impl_->cam, "Height", params_.height);
