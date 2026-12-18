@@ -10,6 +10,7 @@
 #include "solve_pnp.h"
 #include "tracker.h"
 #include "aim.h"
+#include "refine.h"
 #include "serial.h"
 
 #include <opencv2/calib3d.hpp>
@@ -124,7 +125,7 @@ static bool load_extrinsic(const std::string& path, Mat3& R, Vec3& t) {
     std::string json = read_file(path);
     if (json.empty()) return false;
 
-    size_t pos = json.find("R_camera_to_gimbal");
+    size_t pos = json.find("\"R_camera_to_gimbal\"");
     if (pos == std::string::npos) return false;
     // JSON 里 R 数组带换行缩进(和 camera_matrix 一样), 只找第一个 '['
     // (原来的 "[[" 假设两个括号紧挨, 会加载失败 -> has_extrinsic=false -> 不出 track)
@@ -147,7 +148,7 @@ static bool load_extrinsic(const std::string& path, Mat3& R, Vec3& t) {
          vals[6], vals[7], vals[8];
 
     // t_camera_to_gimbal_m
-    pos = json.find("t_camera_to_gimbal_m");
+    pos = json.find("\"t_camera_to_gimbal_m\"");
     if (pos == std::string::npos) return false;
     const char* pt = json.c_str() + pos;
     double tv[3];
@@ -292,19 +293,24 @@ int main(int argc, char** argv) {
         // 检测
         auto dets = detector.detect(frame);
 
-        // PnP -> 检测列表
+        // 角点细化(对齐 Python refine_corners) + PnP -> 检测列表
         std::vector<Detection> detections;
         std::vector<bool> det_ok;   // 每块板 PnP 是否成功(给 HUD 用)
+        std::vector<RefineInfo> refine_infos;
+        std::vector<std::vector<cv::Point2f>> refined_corners;
         for (auto& d : dets) {
             Detection det;
             bool ok = false;
+            std::vector<cv::Point2f> corners(d.corners.begin(), d.corners.end());
+            RefineInfo rinfo;
+            std::vector<cv::Point2f> refined = refine_corners(frame, d.box, corners, rinfo);
+            refine_infos.push_back(rinfo);
+            refined_corners.push_back(refined);
             if (use_ref) {
-                ok = build_detection(std::vector<cv::Point2f>(d.corners.begin(), d.corners.end()),
-                                     &rot_to_ref, &trans_to_ref, det);
+                ok = build_detection(refined, &rot_to_ref, &trans_to_ref, det);
             } else if (!cfg.use_imu) {
                 // 无 IMU 模式: 用相机系坐标(has_ref=false)
-                ok = build_detection(std::vector<cv::Point2f>(d.corners.begin(), d.corners.end()),
-                                     nullptr, nullptr, det);
+                ok = build_detection(refined, nullptr, nullptr, det);
             } else {
                 // 关键对齐 Python: IMU 存在但 stale 时, 不把相机系坐标喂给参考系 EKF
                 // (两套坐标系混用会整体偏移/追不上)。此时跳过该帧检测, 只做预测。
@@ -383,13 +389,21 @@ int main(int argc, char** argv) {
                                 cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 255), 1,
                                 cv::LINE_AA);
                 }
+                // 四边形: refine 通过 -> 绿色细化四边形; 否则黄色 YOLO 角点四边形
+                bool accepted = (i < refine_infos.size() && refine_infos[i].accept &&
+                                 i < refined_corners.size() && refined_corners[i].size() == 4);
                 std::vector<cv::Point> quad;
-                for (int k = 0; k < 4; ++k)
-                    quad.emplace_back(cvRound(d.corners[k].x), cvRound(d.corners[k].y));
-                bool ok = (i < det_ok.size() && det_ok[i]);
+                if (accepted) {
+                    for (int k = 0; k < 4; ++k)
+                        quad.emplace_back(cvRound(refined_corners[i][k].x),
+                                          cvRound(refined_corners[i][k].y));
+                } else {
+                    for (int k = 0; k < 4; ++k)
+                        quad.emplace_back(cvRound(d.corners[k].x), cvRound(d.corners[k].y));
+                }
                 cv::polylines(frame, std::vector<std::vector<cv::Point>>{quad}, true,
-                              ok ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 255, 255),
-                              ok ? 2 : 1, cv::LINE_AA);
+                              accepted ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 255, 255),
+                              accepted ? 2 : 1, cv::LINE_AA);
             }
             if (track) {
                 // ===== 和 Python draw_model / draw_plate 一致 =====
@@ -470,11 +484,20 @@ int main(int argc, char** argv) {
                 imu_status = ib;
             }
             std::snprintf(buf, sizeof(buf), "FPS %5.1f  refine %s  filter %s  %s  %s",
-                          fps_value, "off", "on", "auto", imu_status.c_str());
+                          fps_value, "on", "on", "auto", imu_status.c_str());
             lines.emplace_back(buf);
             for (size_t i = 0; i < dets.size(); ++i) {
                 bool ok = (i < det_ok.size() && det_ok[i]);
-                std::snprintf(buf, sizeof(buf), "#%zu  pnp %s", i, ok ? "yes" : "no");
+                if (i < refine_infos.size()) {
+                    const RefineInfo& ri = refine_infos[i];
+                    std::snprintf(buf, sizeof(buf),
+                                  "#%zu %-8s %s cost %.2f area %.2f shift %.2f pnp %s",
+                                  i, ri.method.c_str(), ri.accept ? "OK" : "--",
+                                  ri.cost, ri.area_ratio, ri.shift_ratio,
+                                  ok ? "yes" : "no");
+                } else {
+                    std::snprintf(buf, sizeof(buf), "#%zu  pnp %s", i, ok ? "yes" : "no");
+                }
                 lines.emplace_back(buf);
             }
             if (track) {

@@ -138,6 +138,7 @@ set(SOURCES
     src/serial.cpp
     src/detector.cpp
     src/solve_pnp.cpp
+    src/refine.cpp
     src/tracker.cpp
     src/aim.cpp
     src/camera.cpp
@@ -149,6 +150,7 @@ set(HEADERS
     include/serial.h
     include/detector.h
     include/solve_pnp.h
+    include/refine.h
     include/tracker.h
     include/aim.h
     include/camera.h

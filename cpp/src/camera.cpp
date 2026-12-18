@@ -104,7 +104,7 @@ bool HikCamera::open() {
     // BalanceRatio 是整数(绿色基准 1024, 上限 16376)
     // 以下为室内灯光下相机当前的一组值, 偏色就调这三个数
     {
-        const int wb_ratio[3] = {1458, 1024, 1957};   // Red, Green, Blue
+        const int wb_ratio[3] = {1950, 1024, 2450};   // Red, Green, Blue
         MV_CC_SetEnumValue(impl_->cam, "BalanceWhiteAuto", MV_BALANCEWHITE_AUTO_OFF);
         for (int sel = 0; sel < 3; ++sel) {
             MV_CC_SetEnumValue(impl_->cam, "BalanceRatioSelector", sel);
