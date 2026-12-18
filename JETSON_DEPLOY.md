@@ -49,12 +49,12 @@ export LD_LIBRARY_PATH=/opt/MVS/lib/aarch64:/opt/MVS/lib:$LD_LIBRARY_PATH
 - 串口发送开关：`SERIAL_TX_ENABLED`（环境变量 `VISION_TX=0` 可只收不发）
 - 其余：角点细化（refine）、EKF、fire 裁决、`ref_id` 变更重置、HUD、二值化调试面板、无显示自动关窗（`--no-show`）、`np.bool` 兼容补丁
 
-### 1.2 C++ 版 `cpp/`（可编译、可运行，已上 USB3）
+### 1.2 C++ 版 `cpp/`（可编译、可运行）
 
 - 引擎：`best_cpp_768.engine`（`nvonnxparser` 从 `best.onnx` 现场构建，**无** Ultralytics metadata）
 - 帧率：**28~33 fps**（USB3 相机已跑通；1440×1080 @60fps 配置，当前受检测计算限制）
-- 相机：**默认直接启动（不强制 USB3）**，USB2（480M）也能跑（约 24 fps）；
-  需要 USB3（可到 28~33 fps）时可选 `deploy/usb3_guard.sh`（`speed=5000` 才通过，否则复位 hub 重试）
+- 相机：**直接按实际枚举的 USB 速率启动**（USB3 守护已移除）；
+  USB3（`speed=5000`）可到 28~33 fps，USB2（480M）约 24 fps，两者都能跑
 - IMU：`serial.cpp` 已加 `cfmakeraw()` + 双帧布局；**921600 下 imu=LIVE**（good 持续增长）
 - 检测后处理已修正：实际输出 `[1, 17, 12096]` 通道主序（4 box + 1 class + 4×3 keypoints），加了置信度阈值、NMS、letterbox 反变换
 - 绘制已对齐 Python：
@@ -82,9 +82,8 @@ export LD_LIBRARY_PATH=/opt/MVS/lib/aarch64:/opt/MVS/lib:$LD_LIBRARY_PATH
 
 ### 1.4 2026-12-17 当天进展
 
-- **USB3 相机跑通**：`deploy/usb3_guard.sh` 守护（`speed=5000` 才通过，否则复位 hub 重试）；
-  MVS 打开 `1440×1080 @ 60 fps`，帧率从 24.1 → **28.7~33.5 fps**
-  （该守护为**可选**；当前默认**直接启动**，USB2 也接受、约 24fps）
+- **USB3 相机跑通**：MVS 打开 `1440×1080 @ 60 fps`，帧率从 24.1 → **28.7~33.5 fps**
+  （当时用一个 USB3 守护脚本强制 `speed=5000`；**该脚本已移除**，现在直接按实际枚举速率启动）
 - **IMU 921600**（C 板与 Jetson 两端一致），`imu=LIVE`
 - 推流卡顿排查：加 `[stream-dbg] encode #N` 计数确认编码线程在跑；重启后推流恢复连续出帧（142 帧/5s ≈ 28.4fps）
 - 优雅退出 `SIGTERM` 后相机 U3V 不再被锁死（之前 `kill -9` 后 MVS 枚举不到，只能物理重插）
@@ -181,11 +180,7 @@ export LD_LIBRARY_PATH=/opt/MVS/lib/aarch64:/opt/MVS/lib:$LD_LIBRARY_PATH
 ./cpp/build/bin/armor_vision --port /dev/ttyTHS0 --baud 921600 --stream 8080 --engine best_cpp_768.engine
 ```
 
-**（可选）** 需要强制 USB3 时用守护脚本；**默认不加保护，直接启动即可**（USB2 也能跑，~24 fps，帧率低一点没关系）：
-
-```bash
-sudo bash deploy/usb3_guard.sh --armor_vision
-```
+**USB3 守护已移除**：像上面这样直接启动即可（当前枚举到什么 USB 速率就用什么，USB2 也能跑，~24 fps）。
 
 常用参数：`--port` `--baud` `--no-imu` `--engine` `--onnx` `--show` `--max-frames` `--stream PORT`
 
@@ -234,7 +229,7 @@ disown
 | `qt.qpa.xcb: could not connect to display` | 无 DISPLAY 时 `cv2.imshow` 崩；Python 自动关窗，C++ 默认 `show=false` |
 | SSH 打不开、`VID_0955` 消失 | Jetson 重启或 USB NCM 掉线；等重新枚举/重插 USB-C |
 | CPU 版帧率 24 fps 上不去 | 相机接了 USB2（480M）带宽上限 |
-| 相机 USB3/2 掉档（`speed=480`） | 默认**不强制**（USB2 也接受，~24fps）；需要 USB3 时可选 `deploy/usb3_guard.sh`：检查 `speed==5000`，不满足则 `unbind/bind` 相机所在 hub 重试 |
+| 相机 USB3/2 掉档（`speed=480`） | 不再强制 USB3；直接按当前枚举速率跑（USB2 ~24fps）。想回 USB3 就物理重插，或手动 `echo 2-1 > unbind` / `bind` 复位 hub |
 | `kill -9` 后 MVS 枚举不到相机 | 相机 U3V 状态被锁；只能物理重插（或整板重启）。用 `kill -TERM` 优雅退出（C++ 已加 SIGINT/SIGTERM） |
 
 ---
@@ -249,7 +244,7 @@ disown
       → 读到 R 第一行（`t=0.0326,-0.0138,0.9994`），真值 `0.0836,-0.0452,0.0442`；需改成带冒号的键或 `rfind`
 - [ ] C++ 角点细化未移植（HUD 显示 `refine off`）
 - [ ] C++ 二值化调试面板未移植
-- [ ] USB3 掉档：**默认已不强制（USB2 可接受 ~24fps）**；`usb3_guard.sh` 保留为可选项；`kill -9` 会让相机 U3V 枚举不到（要物理重插），已加 SIGTERM 优雅退出
+- [ ] USB3 掉档：**已移除 USB3 守护脚本**，不再强制（USB2 也可接受 ~24fps）；`kill -9` 会让相机 U3V 枚举不到（要物理重插），已加 SIGTERM 优雅退出
 - [ ] 引擎跨脚本兼容验证（Python 导出的 engine 能否给 C++ 直接用）
 - [ ] 局域网/公网推流（PC `netsh portproxy` 或内网穿透，未实施）
 - [ ] 推流鉴权（当前无鉴权，局域网内任何人可看）
