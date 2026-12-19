@@ -18,7 +18,7 @@ namespace armor {
 struct CameraParams {
     double exposure_us = 11000.0;
     double gain_db = 14.0;
-    int    target_fps = 60;
+    int    target_fps = 30;   // 帧率上限: 40fps 下 USB3 约 1 分钟就 reset, 30 可稳
     int    width = IMAGE_WIDTH;
     int    height = IMAGE_HEIGHT;
     double gamma = 0.7;

@@ -116,6 +116,7 @@ bool HikCamera::open() {
     MV_CC_SetIntValue(impl_->cam, "Width", params_.width);
     MV_CC_SetIntValue(impl_->cam, "Height", params_.height);
     MV_CC_SetEnumValue(impl_->cam, "PixelFormat", PixelType_Gvsp_BayerRG8);
+    // 帧率上限: 用 target_fps 限速(不限速会 USB 溢出 -> endpoint halt/reset)
     MV_CC_SetBoolValue(impl_->cam, "AcquisitionFrameRateEnable", true);
     MV_CC_SetFloatValue(impl_->cam, "AcquisitionFrameRate", static_cast<float>(params_.target_fps));
 
