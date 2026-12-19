@@ -258,6 +258,10 @@ int main(int argc, char** argv) {
     std::array<double, 4> latest_quat{1,0,0,0};
     bool has_quat = false;
 
+    // yaw/pitch 角速度(rad/s) = 相邻两次发送的角度增量差 / dt
+    double prev_yaw_delta = 0.0, prev_pitch_delta = 0.0;
+    double prev_delta_time = -1.0;
+
     while (!g_shutdown.load()) {
         if (!camera.read(frame, timestamp) || frame.empty()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -355,7 +359,19 @@ int main(int argc, char** argv) {
                 bool fire = fire_arbiter.update(should_fire);
                 uint32_t ts_ms = static_cast<uint32_t>(
                     std::max(0.0, (timestamp - program_start) * 1000.0));
-                bool sent = imu.send_angle_delta(yaw_delta, pitch_delta, ts_ms, fire);
+                double yaw_omega = 0.0, pitch_omega = 0.0;
+                if (prev_delta_time > 0.0) {
+                    double dt = timestamp - prev_delta_time;
+                    if (dt > 1e-4) {
+                        yaw_omega = wrap_angle(yaw_delta - prev_yaw_delta) / dt;
+                        pitch_omega = (pitch_delta - prev_pitch_delta) / dt;
+                    }
+                }
+                prev_yaw_delta = yaw_delta;
+                prev_pitch_delta = pitch_delta;
+                prev_delta_time = timestamp;
+                bool sent = imu.send_angle_delta(yaw_delta, pitch_delta,
+                                                 yaw_omega, pitch_omega, ts_ms, fire);
                 char txbuf[128];
                 if (sent) {
                     std::snprintf(txbuf, sizeof(txbuf),

@@ -48,20 +48,26 @@ uint16_t crc16(const std::vector<uint8_t>& data) {
 static constexpr uint8_t CMD_HEADER[] = {0xA5, 0x5A};
 static constexpr uint8_t CMD_TAIL[] = {0x0D, 0x0A};
 static constexpr double CMD_ANGLE_SCALE = 10000.0;
+static constexpr double CMD_OMEGA_SCALE = 1000.0;   // 角速度 rad/s * 1000
 
 std::vector<uint8_t> build_angle_command(double yaw_delta_rad, double pitch_delta_rad,
+                                         double yaw_omega_rad_s, double pitch_omega_rad_s,
                                          uint32_t timestamp_ms, bool fire) {
     int32_t yaw_scaled = static_cast<int32_t>(std::lround(yaw_delta_rad * CMD_ANGLE_SCALE));
     int32_t pitch_scaled = static_cast<int32_t>(std::lround(pitch_delta_rad * CMD_ANGLE_SCALE));
+    int32_t yaw_w_scaled = static_cast<int32_t>(std::lround(yaw_omega_rad_s * CMD_OMEGA_SCALE));
+    int32_t pitch_w_scaled = static_cast<int32_t>(std::lround(pitch_omega_rad_s * CMD_OMEGA_SCALE));
     if (yaw_scaled < -32768 || yaw_scaled > 32767 ||
         pitch_scaled < -32768 || pitch_scaled > 32767) {
         // 超出 int16 范围，直接钳位(而非抛异常)
         yaw_scaled = std::max(-32768, std::min(32767, yaw_scaled));
         pitch_scaled = std::max(-32768, std::min(32767, pitch_scaled));
     }
+    yaw_w_scaled = std::max(-32768, std::min(32767, yaw_w_scaled));
+    pitch_w_scaled = std::max(-32768, std::min(32767, pitch_w_scaled));
 
     std::vector<uint8_t> payload;
-    payload.reserve(11);
+    payload.reserve(15);   // 帧头2 + fire1 + yaw2 + pitch2 + yaw_w2 + pitch_w2 + t_ms4
     payload.push_back(CMD_HEADER[0]);
     payload.push_back(CMD_HEADER[1]);
     payload.push_back(fire ? 0x01 : 0x00);
@@ -71,6 +77,12 @@ std::vector<uint8_t> build_angle_command(double yaw_delta_rad, double pitch_delt
     // pitch int16 小端
     payload.push_back(static_cast<uint8_t>(pitch_scaled & 0xFF));
     payload.push_back(static_cast<uint8_t>((pitch_scaled >> 8) & 0xFF));
+    // yaw 角速度 int16 小端 (rad/s * 1000)
+    payload.push_back(static_cast<uint8_t>(yaw_w_scaled & 0xFF));
+    payload.push_back(static_cast<uint8_t>((yaw_w_scaled >> 8) & 0xFF));
+    // pitch 角速度 int16 小端 (rad/s * 1000)
+    payload.push_back(static_cast<uint8_t>(pitch_w_scaled & 0xFF));
+    payload.push_back(static_cast<uint8_t>((pitch_w_scaled >> 8) & 0xFF));
     // 时间戳 uint32 小端
     payload.push_back(static_cast<uint8_t>(timestamp_ms & 0xFF));
     payload.push_back(static_cast<uint8_t>((timestamp_ms >> 8) & 0xFF));
@@ -252,9 +264,12 @@ bool ImuReceiver::ref_id_changed() {
 }
 
 bool ImuReceiver::send_angle_delta(double yaw_delta_rad, double pitch_delta_rad,
+                                   double yaw_omega_rad_s, double pitch_omega_rad_s,
                                    uint32_t timestamp_ms, bool fire) {
     if (fd_ < 0) return false;
-    auto frame = build_angle_command(yaw_delta_rad, pitch_delta_rad, timestamp_ms, fire);
+    auto frame = build_angle_command(yaw_delta_rad, pitch_delta_rad,
+                                     yaw_omega_rad_s, pitch_omega_rad_s,
+                                     timestamp_ms, fire);
     ssize_t written = ::write(fd_, frame.data(), frame.size());
     return written == static_cast<ssize_t>(frame.size());
 }

@@ -22,6 +22,7 @@ uint16_t crc16(const std::vector<uint8_t>& data);
 // 组帧: 角度增量 + fire 字节(0x01=锁定+建议射击)
 // 返回完整 15 字节帧
 std::vector<uint8_t> build_angle_command(double yaw_delta_rad, double pitch_delta_rad,
+                                         double yaw_omega_rad_s, double pitch_omega_rad_s,
                                          uint32_t timestamp_ms, bool fire);
 
 // 四元数帧解析结果
@@ -57,6 +58,7 @@ public:
 
     // 发送角度增量帧
     bool send_angle_delta(double yaw_delta_rad, double pitch_delta_rad,
+                          double yaw_omega_rad_s, double pitch_omega_rad_s,
                           uint32_t timestamp_ms, bool fire);
 
     // 统计
