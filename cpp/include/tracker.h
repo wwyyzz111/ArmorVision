@@ -41,6 +41,7 @@ private:
     std::array<bool, 4> plate_angle_seen_{};
 
     bool initialized_ = false;
+    bool limit_hit_ = false;   // 学到的 plate_dz/plate_da 顶到限幅 -> 重置滤波器
     double last_timestamp_ = 0.0;
     double last_measurement_timestamp_ = -1e9;
     int last_armor_id_ = 0;

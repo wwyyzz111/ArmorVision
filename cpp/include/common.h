@@ -127,11 +127,11 @@ constexpr double OMEGA_MAX                  = 40.0;
 // ============================================================================
 constexpr bool   PLATE_HEIGHT_TRACKING    = true;
 constexpr double PLATE_HEIGHT_LEARN_RATE  = 0.10;
-constexpr double PLATE_HEIGHT_LIMIT_M     = 0.35;
+constexpr double PLATE_HEIGHT_LIMIT_M     = 0.08;   // 收紧: 原 0.35, 学歪了整车高度会散
 constexpr bool   PLATE_ANGLE_TRACKING     = true;
 constexpr double PLATE_ANGLE_LEARN_RATE   = 0.08;
-constexpr double PLATE_ANGLE_LIMIT_DEG    = 12.0;
-constexpr bool   RADIUS_TRACKING          = true;
+constexpr double PLATE_ANGLE_LIMIT_DEG    = 4.0;    // 收紧: 原 12, 学歪了板间不再 90°
+constexpr bool   RADIUS_TRACKING          = false;  // 关掉在线半径学习, 固定 0.30
 constexpr double RADIUS_LEARN_RATE        = 0.02;
 constexpr double RADIUS_LIMIT_MIN_M       = 0.15;
 constexpr double RADIUS_LIMIT_MAX_M       = 0.45;
@@ -215,6 +215,7 @@ struct Detection {
     Vec3 position;
     double yaw;
     double error_px;
+    double cam_yaw = 0.0;   // 相机系 yaw (solve_pnp 诊断输出用)
 };
 
 // 一块装甲板的位姿：(R_armor2ekf, T_armor2ekf)

@@ -6,6 +6,7 @@
 #include "tracker.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <tuple>
 
 namespace armor {
@@ -23,6 +24,7 @@ void ArmorTracker::reset() {
     plate_da_.fill(0.0);
     plate_angle_seen_.fill(false);
     initialized_ = false;
+    limit_hit_ = false;
     last_timestamp_ = 0.0;
     last_measurement_timestamp_ = -1e9;
     last_armor_id_ = 0;
@@ -221,6 +223,7 @@ void ArmorTracker::learn_plate_height(int id, double z_measured) {
 
     double residual = z_measured - armor_z(x_, id);
     plate_dz_[id] += PLATE_HEIGHT_LEARN_RATE * residual;
+    if (std::abs(plate_dz_[id]) > PLATE_HEIGHT_LIMIT_M) limit_hit_ = true;
     plate_seen_[id] = true;
 
     int seen_count = 0;
@@ -245,6 +248,7 @@ void ArmorTracker::learn_plate_angle(int id, double yaw_measured) {
 
     double residual = wrap_angle(yaw_measured - armor_angle(x_, id));
     plate_da_[id] += PLATE_ANGLE_LEARN_RATE * residual;
+    if (std::abs(plate_da_[id]) > PLATE_ANGLE_LIMIT_DEG * DEG2RAD) limit_hit_ = true;
     plate_angle_seen_[id] = true;
 
     int seen_count = 0;
@@ -417,6 +421,11 @@ const TrackResult* ArmorTracker::update(double timestamp, const std::vector<Dete
         // 先学慢变量，再更新滤波器
         learn_plate_height(id, det.position[2]);
         learn_plate_angle(id, det.yaw);
+        if (limit_hit_) {
+            std::fprintf(stderr, "\n[EKF] plate_dz/plate_da 顶到限幅, reset tracker\n");
+            reset();
+            return nullptr;
+        }
 
         apply_update(meas, noise, id);
         used_ids.push_back(id);
