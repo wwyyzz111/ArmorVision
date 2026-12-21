@@ -1,0 +1,99 @@
+# 修改记录（相对上游 ArmorVision）
+
+本仓库基于 `https://github.com/wwyyzz111/ArmorVision`，本文档记录相对上游的**全部修改**，按三块：
+1) Jetson Xavier NX 80fps 帧率调优（`d39b25c`）；2) 步兵场景跟踪/预测/瞄准优化；3) 文档与测试。
+
+> 所有改动都在 `cpp/`（C++ 版，Jetson 部署主力）；Python 版 `main.py` 保持上游原样，**两套管线目前不一致**。
+
+---
+
+## 一、Jetson Xavier NX 80fps 帧率调优（上游 d39b25c 已包含）
+
+| 文件 | 改动 |
+|---|---|
+| `cpp/src/camera.cpp` | 相机 target_fps 30→90；曝光 11000→5000 us（帧周期 12.5 ms，曝光必须 < 帧周期） |
+| `cpp/src/detector.cpp` | pinned host 内存 + 私有 CUDA stream（`cudaMemcpyAsync` + `enqueueV3(stream)` + 流同步）；预处理改 OpenCV 整型快速路径（resize → copyTo → cvtColor → convertTo 1/255 → 逐行去交织 CHW），去掉逐像素 float 循环；后处理置信度先扫最大值、`nth_element` 取 Top-512、栈数组 `kp[4]` |
+| `cpp/src/refine.cpp` | 角点细化零堆分配（复用缓冲/固定数组）、积分图 + 固定 4 槽位、Top-3 插入选择 |
+| `cpp/src/solve_pnp.cpp` | PnP 固定尺寸 Eigen（8x3 闭式正规方程）；枚举阶段提前返回的错误门限移除，solvePnP 精修后判门限（与 Python 一致） |
+| `cpp/src/main.cpp` | 取流独立线程 + 双缓冲 latest-frame；推流无客户端不编码、默认 640/quality 60、每 3 帧一次；HUD 可关 |
+| `cpp/src/serial.cpp` | 串口 poll 复用缓冲 + `memchr` |
+| `cpp/CMakeLists.txt` | 去掉 `-ffast-math`（`std::isfinite` 不能被优化掉） |
+| `cpp/config/params.json` | 新增 `camera_fps / exposure_us / gain_db / refine_mode / stream_every / enable_hud` |
+
+实测参考（Jetson Xavier NX 8G）：调优前 28~40 fps → 调优后 80 fps 目标；本机（M5 单核等价）refine 7/7 帧与 Python 逐像素一致（maxdiff 0.000 px），PnP 7/7 有效解。
+
+---
+
+## 二、步兵场景跟踪 / 预测 / 瞄准优化（本仓库新增）
+
+### 2.1 跟踪器 `cpp/src/tracker.cpp` + `cpp/include/tracker.h`
+
+| # | 改动 | 解决的问题 |
+|---|---|---|
+| 1 | **初始化角固定 0** + 首帧 6 次 `apply_update` | 初始化拿观测 yaw 当状态 yaw，`yaw + id·90°` 板身份错位；reset 后 yaw 滞后约 90°，要 10 帧才收敛 |
+| 2 | **匹配只取马氏距离最小**（撤回 `preferred_id` 锁板） | 偏好上一帧的板会把转过 90° 的观测硬挂到旧板，角度量测注入 90° 跳变，ω 被甩到 **-13.7 rad/s** |
+| 3 | **慢变量学习门控**：`learn_frames_ < 30` 冻结 + 残差 `|r| > 0.02` 不学 + 限幅检查放到钳位后 | `plate_da` 正反馈学歪到 -3.4°；`plate_dz` 在高速切换时瞬态顶限幅触发 reset |
+| 4 | **观测锚点** `anchor_id_/anchor_pos_/anchor_valid_` | 预测起点应是本帧实测板位，不是滤波后状态（有滞后、误差会累积） |
+| 5 | **有效角速度** `omega_eff_`（同板相邻帧角度差分 0.3 + `x_[7]` 0.7） | 换板帧 `x_[7]` 被量测拉偏 |
+| 6 | **自适应 Q（NIS）** `q_scale = clamp(nis/4, 0.25, 4)`，观测噪声 `R /= q_scale` | 急停/急转单帧新息突然变大，固定 R 跟不上 |
+| 7 | **预测接口** `predict_position(id, dt)` / `predict_displacement` | `dt==0` 曾返回零向量；非锚点板误用锚点位置（误差 4.3°） |
+| 8 | **`predict_anchor_plate(dt)`**（新） | 瞄准点 = 发射瞬间正对相机的板转 dt 后的位置（锚点板圆弧外推），旧接口相当于延后发射 |
+| 9 | **`anchor_plate_angle()`**（新） | 角度起点由锚点实测位置反推，避免 EKF yaw 相位滞后把切向方向转偏 |
+| 10 | **`center_velocity_clean()`**（新） | 中心位置一阶差分抑制小陀螺下中心速度的零点漂移 |
+| 11 | 暴露 `last_measurement_time()` / `last_timestamp()` / `has_anchor()` / `anchor_position()` / `angular_velocity()` / `last_matched_id()` / `state_position()` | 开火判定与调试 |
+
+### 2.2 瞄准 `cpp/src/aim.cpp` + `cpp/include/aim.h`
+
+- 新增 `aim_pipeline(track, tracker, quat, latency_s, v0, gravity, drag_k, target_dt_floor_s, …)`：
+  帧龄/延迟 → 飞时迭代（5 次，`|Δt|<1e-4` 收敛）→ 重力/阻力下坠 → 相对当前 IMU 姿态的 yaw/pitch 增量。
+- 新增 `ballistic_drop(horiz, fly, v0, g, drag_k)`：`0.5·g·t² + (1/3)·k·v0·t³`（线性阻力近似，`k` 由 >5 m 射程标定）。
+- 兼容包装 `angle_delta_from_imu_reference_predict(...)` 保留；旧 `angle_delta_from_imu_reference` 不动。
+
+### 2.3 主循环 `cpp/src/main.cpp`
+
+- CLI：`--v0`（弹丸初速，0=关弹道）、`--latency-ms`（固定处理延迟，默认 10）、`--drag-k`（阻力系数，默认 0）。
+- `params.json` 新增并读取：`bullet_v0_mps / latency_ms / drag_k / target_lost_s`（命令行优先级更高）。
+- 帧龄 = `monotonic_seconds() - timestamp`，与固定延迟一起进 `aim_pipeline`。
+- **丢目标停火**：`obs_age = timestamp - tracker.last_measurement_time()`，超过 `target_lost_s`（默认 0.25 s）则 `should_fire=false`。
+- TX 调试行追加 `fly=…ms age=…ms rng=…m obs=…ms`。
+
+### 2.4 常量 `cpp/include/common.h`
+
+- `MAX_PREDICT_DT` 0.1 → 0.5（3 m@25 m/s 飞时已 0.12 s）。
+- `OMEGA_DECAY_TAU_S`（默认 0）：>0 时预测按 `exp(-dt/τ)` 衰减角速度（停转场景旋钮，实测会压低真值 ω，默认关）。
+
+---
+
+## 三、文档与测试（本仓库新增）
+
+| 文件 | 说明 |
+|---|---|
+| `cpp/docs/TRACKING_OPT.md` | 跟踪/瞄准优化：改动清单、原理、验证数据、调参指南、已知限制 |
+| `cpp/docs/CHANGELOG.md` | 本文件（相对上游的全部修改） |
+| `cpp/tests/*.cpp` + `README.md` | 5 个纯 CPU 验证程序（不需要相机与 TensorRT）+ 编译/运行说明 |
+| `cpp/README.md` | 补充新参数、预测/弹道配置表、跟踪优化入口 |
+| `README.md` | 管线第 7 步、相关文档链接 |
+
+---
+
+## 四、关键验证数据（3 m 合成观测，纯 CPU）
+
+| 场景 | 现在 0.1 s 预测误差 | 不预测基线 |
+|---|---|---|
+| 小陀螺 2 rad/s + 平移 | 0.052° | 0.229° |
+| 小陀螺 8 rad/s | 0.092° | 3.983° |
+| 小陀螺 14 rad/s | 0.081° | 5.404° |
+| 纯平移 1.5 m/s | 0.017° | 0.210° |
+
+端到端（帧龄 30 ms + 飞时 + 重力，v0=25）：小陀螺 2/8/14 从 2.831/5.539/5.632° → 1.085/0.901/0.763°；
+复合机动（小陀螺 8 → 急停 → 反向 4）0.690°（旧瞄准 4.134°）。弹道 3 m@v0=25：fly 0.1200 s（理论 0.1200）、pitch −1.3483°（理论 −1.3490°）。
+
+---
+
+## 五、已知限制
+
+1. **急停（ω 8→0 阶跃）**：首帧按旧 ω 外推，约 2.6°，6 帧内自适应 Q 拉回；要缓解可开 `OMEGA_DECAY_TAU_S`（会压低真值 ω）。
+2. **遮挡超 `LOST_TIMEOUT_S`(0.3 s)** 触发 reset，恢复首帧有 0.02~0.14 m 瞬态（5 帧内收敛）；`target_lost_s=0.25` 在该窗口临时停火。
+3. **高速切换（2→14 rad/s 阶跃）** 瞬态 1~2 帧 2~3°（无模型突变，未专门优化）。
+4. **Python 版 `main.py` 未同步** `aim_pipeline`；上板以 C++ 为准。
+5. `sim` 为合成观测（无检测漏检/角点抖动/姿态误差），实机精度以炮位标定与实弹为准。

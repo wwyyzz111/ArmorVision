@@ -1,0 +1,363 @@
+// ============================================================================
+//  detector.cpp —— TensorRT YOLO Pose 检测实现
+//  对应 Python armorDetect.py
+//
+//  性能要点(详见 detector.h 顶部):
+//   pinned 内存 + 私有 CUDA stream + 整型快速预处理 + Top-K 后处理
+// ============================================================================
+
+#include "detector.h"
+#include "solve_pnp.h"
+
+#include <opencv2/imgproc.hpp>
+#include <cuda_runtime.h>
+#include <NvInfer.h>
+#include <NvOnnxParser.h>
+#include <fstream>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+namespace armor {
+
+using namespace nvinfer1;
+
+// ———— TRT Logger ————
+class TrtLogger : public ILogger {
+public:
+    void log(Severity severity, const char* msg) noexcept override {
+        if (severity <= Severity::kWARNING)
+            std::fprintf(stderr, "[TRT] %s\n", msg);
+    }
+};
+static TrtLogger g_logger;
+
+Detector::Detector() = default;
+
+Detector::~Detector() {
+    if (stream_) cudaStreamDestroy(stream_);
+    if (input_buf_) cudaFree(input_buf_);
+    if (output_buf_) cudaFree(output_buf_);
+    if (input_host_) cudaFreeHost(input_host_);
+    if (output_host_) cudaFreeHost(output_host_);
+}
+
+bool Detector::load_engine(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f.good()) return false;
+    f.seekg(0, std::ios::end);
+    size_t size = f.tellg();
+    f.seekg(0, std::ios::beg);
+    std::vector<char> data(size);
+    f.read(data.data(), size);
+
+    runtime_.reset(createInferRuntime(g_logger));
+    if (!runtime_) return false;
+    engine_.reset(runtime_->deserializeCudaEngine(data.data(), size));
+    if (!engine_) return false;
+    context_.reset(engine_->createExecutionContext());
+    if (!context_) return false;
+    return true;
+}
+
+bool Detector::build_engine_from_onnx(const std::string& onnx_path, const std::string& engine_path) {
+    std::fprintf(stderr, "[TRT] 未找到 engine，尝试从 ONNX 构建: %s\n", onnx_path.c_str());
+    std::ifstream f(onnx_path, std::ios::binary);
+    if (!f.good()) {
+        std::fprintf(stderr, "[TRT] 找不到 ONNX 模型: %s\n", onnx_path.c_str());
+        return false;
+    }
+
+    auto builder = std::unique_ptr<IBuilder>(createInferBuilder(g_logger));
+    if (!builder) return false;
+    const auto explicit_batch = 1U << static_cast<uint32_t>(NetworkDefinitionCreationFlag::kEXPLICIT_BATCH);
+    auto network = std::unique_ptr<INetworkDefinition>(builder->createNetworkV2(explicit_batch));
+    auto parser = std::unique_ptr<nvonnxparser::IParser>(
+        nvonnxparser::createParser(*network, g_logger));
+
+    if (!parser->parseFromFile(onnx_path.c_str(), 1)) {
+        std::fprintf(stderr, "[TRT] ONNX 解析失败\n");
+        return false;
+    }
+
+    auto config = std::unique_ptr<IBuilderConfig>(builder->createBuilderConfig());
+    config->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE, 1ULL << 30);  // 1GB
+    if (builder->platformHasFastFp16())
+        config->setFlag(BuilderFlag::kFP16);
+
+    auto plan = std::unique_ptr<IHostMemory>(
+        builder->buildSerializedNetwork(*network, *config));
+    if (!plan) {
+        std::fprintf(stderr, "[TRT] engine 构建失败\n");
+        return false;
+    }
+
+    // 写回 engine 文件(下次直接加载)
+    {
+        std::ofstream out(engine_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(plan->data()), plan->size());
+    }
+    std::fprintf(stderr, "[TRT] engine 已保存: %s\n", engine_path.c_str());
+
+    runtime_.reset(createInferRuntime(g_logger));
+    engine_.reset(runtime_->deserializeCudaEngine(plan->data(), plan->size()));
+    if (!engine_) return false;
+    context_.reset(engine_->createExecutionContext());
+    return context_ != nullptr;
+}
+
+bool Detector::init(const Config& cfg) {
+    cfg_ = cfg;
+
+    if (!load_engine(cfg.engine_path)) {
+        if (!build_engine_from_onnx(cfg.onnx_path, cfg.engine_path)) {
+            std::fprintf(stderr, "[TRT] 检测器初始化失败\n");
+            return false;
+        }
+    }
+
+    // 获取输入输出 tensor 信息
+    int num_io = engine_->getNbIOTensors();
+    num_outputs_ = 0;
+    input_w_ = input_h_ = 0;
+    input_size_ = output_size_ = 0;
+    out_names_.clear();
+
+    for (int i = 0; i < num_io; ++i) {
+        const char* name = engine_->getIOTensorName(i);
+        auto dims = engine_->getTensorShape(name);
+        auto mode = engine_->getTensorIOMode(name);
+
+        if (mode == TensorIOMode::kINPUT) {
+            // 输入 [1, 3, H, W]
+            in_name_ = name;
+            input_h_ = dims.d[2];
+            input_w_ = dims.d[3];
+            input_size_ = 1;
+            for (int d = 0; d < dims.nbDims; ++d) input_size_ *= dims.d[d];
+            input_size_ *= sizeof(float);
+        } else {
+            // 输出
+            out_names_.push_back(name);
+            size_t elems = 1;
+            for (int d = 0; d < dims.nbDims; ++d) elems *= dims.d[d];
+            output_dims_.push_back(static_cast<int>(elems));
+            output_size_ += elems * sizeof(float);
+            num_outputs_++;
+        }
+    }
+
+    if (input_size_ == 0 || output_size_ == 0) {
+        std::fprintf(stderr, "[TRT] 无法确定输入/输出尺寸\n");
+        return false;
+    }
+
+    if (cudaMalloc(&input_buf_, input_size_) != cudaSuccess ||
+        cudaMalloc(&output_buf_, output_size_) != cudaSuccess) {
+        std::fprintf(stderr, "[TRT] cudaMalloc 失败 (in=%zu out=%zu)\n", input_size_, output_size_);
+        return false;
+    }
+    // pinned host 内存: 免去普通内存 -> staging 的额外拷贝, H2D/D2H 直接 DMA
+    if (cudaMallocHost(&input_host_, input_size_) != cudaSuccess ||
+        cudaMallocHost(&output_host_, output_size_) != cudaSuccess ||
+        cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
+        std::fprintf(stderr, "[TRT] pinned host 内存/stream 创建失败\n");
+        return false;
+    }
+
+    canvas_u8_.create(input_h_, input_w_, CV_8UC3);
+    canvas_u8_.setTo(cv::Scalar(114, 114, 114));
+    rgb_u8_.create(input_h_, input_w_, CV_8UC3);
+    f_buf_.create(input_h_, input_w_, CV_32FC3);
+
+    // 绑定 tensor 地址一次(engine 不变就无需每帧重绑)
+    context_->setTensorAddress(in_name_, input_buf_);
+    size_t offset = 0;
+    for (size_t i = 0; i < out_names_.size(); ++i) {
+        context_->setTensorAddress(out_names_[i],
+            reinterpret_cast<char*>(output_buf_) + offset);
+        offset += static_cast<size_t>(output_dims_[i]) * sizeof(float);
+    }
+
+    std::fprintf(stderr, "[TRT] 检测器就绪: 输入 %dx%d, %d 个输出 (pinned+stream)\n",
+                 input_w_, input_h_, num_outputs_);
+    return true;
+}
+
+void Detector::warmup() {
+    cv::Mat dummy(input_h_, input_w_, CV_8UC3, cv::Scalar(0, 0, 0));
+    detect(dummy);
+}
+
+void Detector::preprocess(const cv::Mat& bgr, float& scale, float& pad_x, float& pad_y) {
+    const int w = bgr.cols, h = bgr.rows;
+    // letterbox: 等比缩放 + 居中
+    scale = std::min(static_cast<float>(input_w_) / w, static_cast<float>(input_h_) / h);
+    const int new_w = static_cast<int>(w * scale);
+    const int new_h = static_cast<int>(h * scale);
+    pad_x = (input_w_ - new_w) / 2.0f;
+    pad_y = (input_h_ - new_h) / 2.0f;
+
+    // 1) 缩放到 new_w x new_h (INTER_LINEAR 对比 INTER_AREA 在 2x 下采样时快很多)
+    cv::resize(bgr, resized_u8_, cv::Size(new_w, new_h), 0, 0, cv::INTER_LINEAR);
+
+    // 2) 画布整块填 114 再贴, 避免每帧 memset(只有边缘有 pad, 实际直接覆盖即可)
+    const int px = static_cast<int>(pad_x);
+    const int py = static_cast<int>(pad_y);
+    if (px > 0 || py > 0 || new_w < input_w_ || new_h < input_h_) {
+        // 只需填充 padding 区域; 为简单起见整块填充(768x768x3 memset 极便宜)
+        canvas_u8_.setTo(cv::Scalar(114, 114, 114));
+    }
+    resized_u8_.copyTo(canvas_u8_(cv::Rect(px, py, new_w, new_h)));
+
+    // 3) BGR -> RGB (只做一次, 整块 768x768 cvtColor 很快)
+    cv::cvtColor(canvas_u8_, rgb_u8_, cv::COLOR_BGR2RGB);
+
+    // 4) uint8 -> float32 ×(1/255): convertTo 走 SIMD (NEON), 比逐像素循环快一个数量级
+    rgb_u8_.convertTo(f_buf_, CV_32FC3, 1.0f / 255.0f);
+
+    // 5) 去交织成 CHW 三个连续平面。逐行手写三通道交错搬运, 一次遍历 ~59 万像素。
+    const int plane = input_w_ * input_h_;
+    float* dst0 = input_host_;
+    float* dst1 = input_host_ + plane;
+    float* dst2 = input_host_ + 2 * plane;
+    for (int y = 0; y < input_h_; ++y) {
+        const float* src = f_buf_.ptr<float>(y);
+        const int row = y * input_w_;
+        for (int x = 0; x < input_w_; ++x) {
+            dst0[row + x] = src[3 * x + 0];
+            dst1[row + x] = src[3 * x + 1];
+            dst2[row + x] = src[3 * x + 2];
+        }
+    }
+}
+
+std::vector<BoxWithCorners> Detector::postprocess(float scale, float pad_x, float pad_y) {
+    std::vector<BoxWithCorners> results;
+
+    // Ultralytics YOLO pose 导出张量布局(实测): [1, C, N]
+    //   C = 4(xywh) + 1(class conf) + num_keypoints*3(x, y, conf)
+    //   N = anchors (768: 96^2 + 48^2 + 24^2 = 12096)
+    // 通道主序: 第 c 个通道的第 i 个 anchor 在 out[c * N + i]。
+    // 导出图里已经带 sigmoid / dfl 解码, 分数在 [0,1], 坐标是 768 输入图的像素。
+    const int kpt = cfg_.num_keypoints;
+    const int C = 5 + kpt * 3;
+    if (num_outputs_ != 1 || output_dims_.size() != 1) return results;
+    const int total = output_dims_[0];
+    if (C <= 0 || total % C != 0) return results;
+    const int N = total / C;
+    const float* out = output_host_;
+    const float* conf_row = out + 4 * N;
+
+    // 1) 置信度过滤。先粗扫拿 count/最大值, 空帧直接返回(无目标是最常见状态)
+    float max_conf = 0.0f;
+    for (int i = 0; i < N; ++i) {
+        const float c = conf_row[i];
+        if (c > max_conf) max_conf = c;
+    }
+    if (!(max_conf >= cfg_.confidence)) return results;
+
+    struct Cand { float conf; int idx; };
+    std::vector<Cand> cands;
+    cands.reserve(256);
+    for (int i = 0; i < N; ++i) {
+        const float conf = conf_row[i];
+        if (conf >= cfg_.confidence)
+            cands.push_back({conf, i});
+    }
+    if (cands.empty()) return results;
+
+    // Top-K: 候选太多时只保留最高的 K 个(避免 90% 低分锚框全量排序)
+    const size_t k_limit = static_cast<size_t>(cfg_.top_k > 0 ? cfg_.top_k : 512);
+    if (cands.size() > k_limit) {
+        std::nth_element(cands.begin(), cands.begin() + k_limit, cands.end(),
+                         [](const Cand& a, const Cand& b) { return a.conf > b.conf; });
+        cands.resize(k_limit);
+    }
+    std::sort(cands.begin(), cands.end(),
+              [](const Cand& a, const Cand& b) { return a.conf > b.conf; });
+
+    // 2) 反 letterbox 到原图坐标 + NMS
+    struct Box { float x0, y0, x1, y1, conf; int idx; };
+    std::vector<Box> kept;
+    kept.reserve(cfg_.max_targets);
+    const float inv_scale = 1.0f / scale;
+    for (const Cand& cd : cands) {
+        const int i = cd.idx;
+        const float cx = out[0 * N + i], cy = out[1 * N + i];
+        const float w = out[2 * N + i], h = out[3 * N + i];
+        if (!std::isfinite(cx) || !std::isfinite(cy) ||
+            !std::isfinite(w) || !std::isfinite(h)) continue;
+        Box b;
+        b.x0 = (cx - w * 0.5f - pad_x) * inv_scale;
+        b.y0 = (cy - h * 0.5f - pad_y) * inv_scale;
+        b.x1 = (cx + w * 0.5f - pad_x) * inv_scale;
+        b.y1 = (cy + h * 0.5f - pad_y) * inv_scale;
+        b.conf = cd.conf;
+        b.idx = i;
+        if (b.x1 <= b.x0 || b.y1 <= b.y0) continue;
+
+        bool keep = true;
+        for (const Box& k : kept) {
+            const float ix0 = std::max(b.x0, k.x0), iy0 = std::max(b.y0, k.y0);
+            const float ix1 = std::min(b.x1, k.x1), iy1 = std::min(b.y1, k.y1);
+            if (ix1 <= ix0 || iy1 <= iy0) continue;
+            const float inter = (ix1 - ix0) * (iy1 - iy0);
+            const float a = (b.x1 - b.x0) * (b.y1 - b.y0);
+            const float c = (k.x1 - k.x0) * (k.y1 - k.y0);
+            const float iou = inter / std::max(1e-6f, a + c - inter);
+            if (iou > 0.45f) { keep = false; break; }
+        }
+        if (!keep) continue;
+        kept.push_back(b);
+        if (kept.size() >= static_cast<size_t>(cfg_.max_targets)) break;
+    }
+
+    // 3) 关键点(栈数组, 不建 vector)
+    results.reserve(kept.size());
+    for (const Box& b : kept) {
+        BoxWithCorners bc;
+        bc.box = {b.x0, b.y0, b.x1, b.y1};
+        bc.conf = b.conf;
+        cv::Point2f kp[4];
+        bool ok = true;
+        for (int k = 0; k < kpt && k < 4; ++k) {
+            const float px = out[(5 + k * 3 + 0) * N + b.idx];
+            const float py = out[(5 + k * 3 + 1) * N + b.idx];
+            if (!std::isfinite(px) || !std::isfinite(py)) { ok = false; break; }
+            kp[k] = cv::Point2f((px - pad_x) * inv_scale, (py - pad_y) * inv_scale);
+        }
+        if (!ok || kpt < 4) continue;
+        for (int k = 0; k < 4; ++k) bc.corners[k] = kp[k];
+        // 排序: 用固定 4 点冒泡(按 atan2), 避免 std::sort + lambda 开销可忽略但省
+        order_corners_stack(bc.corners);
+        results.push_back(bc);
+    }
+    return results;
+}
+
+std::vector<BoxWithCorners> Detector::detect(const cv::Mat& bgr) {
+    if (!ready() || bgr.empty()) return {};
+
+    float scale, pad_x, pad_y;
+    preprocess(bgr, scale, pad_x, pad_y);
+
+    // H2D: pinned -> device, 异步提交到私有 stream
+    cudaMemcpyAsync(input_buf_, input_host_, input_size_,
+                    cudaMemcpyHostToDevice, stream_);
+    // 推理(TRT 在 stream_ 上排队, 前面 H2D 先完成)
+    if (!context_->enqueueV3(stream_)) {
+        std::fprintf(stderr, "[TRT] enqueueV3 失败\n");
+        cudaStreamSynchronize(stream_);
+        return {};
+    }
+    // D2H: 等推理完成再拷回 pinned
+    cudaMemcpyAsync(output_host_, output_buf_, output_size_,
+                    cudaMemcpyDeviceToHost, stream_);
+    cudaStreamSynchronize(stream_);
+
+    return postprocess(scale, pad_x, pad_y);
+}
+
+} // namespace armor

@@ -1,0 +1,286 @@
+# ArmorVision — RoboMaster 步兵装甲板自瞄视觉
+
+海康 USB3 相机 → YOLO11n-pose（TensorRT）→ 角点细化 → PnP → 整车 EKF（+ IMU 参考系）→ 串口角度/开火输出 + MJPEG 推流。
+
+仓库同时包含 **Python 版**（`main.py`）和 **C++ 版**（`cpp/`，Jetson 部署主力）。
+
+> **本仓库定位**：基于上游 [`wwyyzz111/ArmorVision`](https://github.com/wwyyzz111/ArmorVision) 的优化版本——
+> 1. **Jetson Xavier NX 帧率调优**：30 fps → **80 fps+**
+> 2. **步兵场景跟踪 / 预测 / 瞄准优化**：小陀螺、急停、平移、弹丸飞行时间与下坠补偿
+>
+> 相对上游的全部修改、原理与验证数据见 **[`修改文档.md`](修改文档.md)**；细节见 [`cpp/docs/TRACKING_OPT.md`](cpp/docs/TRACKING_OPT.md)。
+
+---
+
+## 目录结构
+
+```
+ArmorVision/
+├── main.py                     # Python 主程序：检测 → PnP → EKF → 串口/推流/HUD
+├── HikCamera.py                # 海康 MVS 相机封装（曝光/增益/Gamma/像素格式）
+├── imu_serial.py               # IMU 下行解析（29B 四元数）+ 上行角度帧
+├── armorDetect.py              # 角点排序等检测工具
+├── stream_server.py            # MJPEG 推流
+├── cpp/                        # ★ C++ 实现（CMake，Jetson 上直接编译运行）
+│   ├── src/                    #   main / camera / detector / solve_pnp / refine
+│   │   │                       #   tracker / aim / serial / stream
+│   │   ├── docs/               #   TRACKING_OPT.md / CHANGELOG.md
+│   │   └── tests/              #   5 个纯 CPU 验证程序（不需要相机与 TensorRT）
+│   ├── include/
+│   ├── config/params.json      #   运行时配置（相机/模型/弹道/丢目标）
+│   ├── CMakeLists.txt
+│   └── README.md               # C++ 构建与调参说明
+├── deploy/                     # 工具：export_engine.py / bench.py / debug_serial_tx.py + samples
+├── src/Camera/                 # camera_imu_extrinsic.json（外参）、内参 JSON
+├── src/BMI088/                 # BMI088 IMU 原始驱动与标定
+├── tests/                      # test_imu_frames.py
+├── JETSON_DEPLOY.md            # Jetson 部署流程 + 踩坑记录（很详细）
+├── 视觉串口协议_发给主控.md     # 双向串口协议
+├── 视觉上行帧格式_19字节.md     # 新上行帧（新增 yaw/pitch 角速度）说明
+├── 修改文档.md                  # ★ 相对上游的全部修改（帧率 + 跟踪/瞄准）
+├── best.pt / best.onnx         # 模型（YOLO11n-pose）
+└── best_fp16.engine            # TensorRT 引擎（*.engine 不入库，见「模型与引擎」）
+```
+
+## 文档索引
+
+| 文档 | 说明 |
+|---|---|
+| [`修改文档.md`](修改文档.md) | **先读这个**：相对上游的全部修改（两轮改动、验证数据、已知限制） |
+| [`cpp/docs/TRACKING_OPT.md`](cpp/docs/TRACKING_OPT.md) | 跟踪/预测/瞄准优化的原理、改动清单、调参指南 |
+| [`cpp/docs/CHANGELOG.md`](cpp/docs/CHANGELOG.md) | 相对上游的逐文件修改记录 |
+| [`cpp/README.md`](cpp/README.md) | C++ 构建、全部参数、跟踪/弹道配置表 |
+| [`cpp/tests/README.md`](cpp/tests/README.md) | 纯 CPU 验证程序（编译命令 + 实测参考） |
+| [`JETSON_DEPLOY.md`](JETSON_DEPLOY.md) | Jetson 部署流程、排障、历史提交 |
+| [`视觉串口协议_发给主控.md`](视觉串口协议_发给主控.md) | 双向串口协议 |
+| [`视觉上行帧格式_19字节.md`](视觉上行帧格式_19字节.md) | 19 字节上行帧详解 |
+| [`deploy/README.md`](deploy/README.md) | 引擎导出与压测 |
+
+## 管线概览
+
+1. **取流**：海康 MV-CS016-10UC，1440×1080 BayerRG8，`target_fps=90`（2026-12 调优；原 30），曝光默认 5000 us（必须 < 1e6/fps），手动曝光/增益/Gamma、手动白平衡
+2. **检测**：YOLO11n-pose（4 个角点 + 类别），TensorRT FP16，letterbox 640/768
+3. **角点细化**：`refine_corners` —— 4 种二值化（adaptive/otsu_inv/otsu/canny）→ 轮廓 → minAreaRect → 面积/位移/边长代价筛选，通过则用细化四边形
+4. **PnP**：解装甲板位姿 & 外法线 yaw，带重投影误差
+5. **整车 EKF**：8 维状态 `[cx,vx,cy,vy,cz,vz,yaw,ω]`；每块板自己的慢变量 `plate_dz / plate_da`；半径学习；马氏距离编号匹配；重投影误差加权观测噪声
+6. **IMU 参考系补偿**：下行 29 字节四元数帧（921600），四元数 → 参考系旋转/平移
+7. **瞄准/开火**：`aim_from_result`、`angle_delta_from_imu_reference`、`fire_decision` + `FireArbiter`；**C++ 版**新增 `aim_pipeline`：本帧观测板（锚点）沿「中心平移 + 圆弧转动」外推到「帧龄 + 处理延迟 + 弹丸飞行时间」，再补重力/空气阻力下坠（`--v0` / `--latency-ms` / `--drag-k`，`target_lost_s` 丢目标停火）。详见 [`cpp/docs/TRACKING_OPT.md`](cpp/docs/TRACKING_OPT.md)
+8. **输出**：上行 19 字节串口帧（fire / yaw Δ / pitch Δ / yaw ω / pitch ω / t_ms / CRC16 / 0D 0A）
+9. **推流**：HTTP 8080，`/` 看 HTML，`/stream` MJPEG
+
+## 环境（Jetson Xavier NX 8G / Orin Nano）
+
+```
+Linux 5.10.192-tegra aarch64
+Python 3.8.10 / PyTorch 2.2.0+cu / ultralytics 8.4.x
+TensorRT 8.5.2.2 / CUDA 11.4 / numpy 1.24.4
+OpenCV 4.10（C++）、cv2 4.13（Python）
+MVS SDK：/opt/MVS（libMvCameraControl.so）
+Eigen 3.3、CMake 3.16.3、GCC 9
+```
+
+运行前必须设置相机环境变量：
+
+```bash
+export MVCAM_COMMON_RUNENV=/opt/MVS/lib
+export LD_LIBRARY_PATH=/opt/MVS/lib/aarch64:/opt/MVS/lib:$LD_LIBRARY_PATH
+```
+
+## 快速开始
+
+### 1. 克隆
+
+```bash
+git clone https://gitee.com/lyc0r1s/ArmorVision.git
+cd ArmorVision
+```
+
+> 仓库已包含 `best.pt` 与 `best.onnx`（YOLO11n-pose），**不含** TensorRT 引擎 `*.engine`（绑定 GPU 架构，需在目标板上构建，见「模型与引擎」）。
+
+### 2. C++（推荐，Jetson 主力）
+
+```bash
+# 编译（只编译一次；改了代码后重新 make 即可）
+cd ArmorVision/cpp
+mkdir -p build && cd build
+export PATH=/usr/local/cuda/bin:$PATH
+cmake .. && make -j$(nproc)
+
+# 运行（在仓库根目录，模型/内参/外参按相对路径找）
+cd ../..
+export MVCAM_COMMON_RUNENV=/opt/MVS/lib
+export LD_LIBRARY_PATH=/opt/MVS/lib/aarch64:/opt/MVS/lib:$LD_LIBRARY_PATH
+./cpp/build/bin/armor_vision \
+    --port /dev/ttyTHS0 --baud 921600 \
+    --stream 8080 --onnx best.onnx --engine best_cpp_768.engine \
+    --v0 25 --latency-ms 10
+```
+
+常用参数：`--port` `--baud` `--stream PORT` `--engine` `--onnx` `--no-imu` `--show` `--max-frames`
+`--fps` `--exposure` `--gain` `--no-refine` `--no-hud` `--stream-every`
+`--v0`（弹丸初速 m/s，0=关弹道） `--latency-ms` `--drag-k`
+（`--engine` 文件不存在时，会用 `--onnx` 现场构建；更多参数见 [`cpp/README.md`](cpp/README.md)）
+
+后台运行（或直接用 systemd，见下）：
+
+```bash
+setsid nohup ./cpp/build/bin/armor_vision --port /dev/ttyTHS0 --baud 921600 \
+    --stream 8080 --onnx best.onnx --engine best_cpp_768.engine > /tmp/cpp768.log 2>&1 < /dev/null &
+disown
+```
+
+### 3. Python
+
+```bash
+cd ArmorVision
+export MVCAM_COMMON_RUNENV=/opt/MVS/lib
+export LD_LIBRARY_PATH=/opt/MVS/lib/aarch64:/opt/MVS/lib:$LD_LIBRARY_PATH
+python3 main.py --stream 8080 --no-show
+```
+
+### 4. 纯 CPU 跑验证程序（不需要相机与 TensorRT）
+
+```bash
+cd ArmorVision/cpp
+g++ -std=c++17 -O2 -Iinclude tests/test_track.cpp src/tracker.cpp src/aim.cpp -o /tmp/test_track
+/tmp/test_track
+```
+
+其余 4 个程序与实测参考见 [`cpp/tests/README.md`](cpp/tests/README.md)。
+
+### 推流地址
+
+```
+浏览器： http://<jetson-ip>:8080/
+MJPEG：  http://<jetson-ip>:8080/stream
+```
+
+（Jetson 经 USB-C NCM 接 PC 时为 `192.168.55.1`；拔掉 Type-C 后 NCM 网络不可用。）
+
+---
+
+## 模型与引擎
+
+仓库自带 `best.pt`（PyTorch 权重）与 `best.onnx`（ONNX，可直接喂 TensorRT），均为 YOLO11n-pose（训练 imgsz=640 / 576 / 512 中 mAP50-95 最优为 640）。
+`best_fp16.engine` 是上游台式机（x86）导出的引擎，**绑定 GPU 架构，Jetson 上不能直接用**，因此不入库。
+
+**两套引擎不通用**（`.gitignore` 含 `*.engine`，不入库）：
+
+| 引擎 | 构建方式 | 用在哪 |
+|---|---|---|
+| `best_py_768.engine` | Ultralytics `model.export(format="engine")`，带 metadata | Python `main.py` |
+| `best_cpp_768.engine` | `nvonnxparser` / `trtexec` 从 `best.onnx` 构建，无 metadata | C++ `armor_vision` |
+| `best_cpp_640.engine` | 同上（imgsz=640 模型） | C++，帧率更高 |
+
+导出：
+
+```bash
+# Python 引擎（Jetson 上）
+python3 deploy/export_engine.py --imgsz 768 --precision fp16
+
+# C++ 引擎（PC 导出 ONNX → Jetson trtexec）
+#   PC: from ultralytics import YOLO; YOLO("best.pt").export(format="onnx", imgsz=640, dynamic=False)
+trtexec --onnx=best_640.onnx --fp16 --memPoolSize=workspace:1024MiB --saveEngine=best_cpp_640.engine
+# 或直接让 armor_vision 现场构建： --onnx best_640.onnx --engine best_cpp_640.engine
+```
+
+> 注意：C++ 加载 Ultralytics 导出的 engine 会 `magicTagRead` 失败；Python 加载 nvonnxparser 引擎会 `Metadata not found` —— 必须用各自对应的 engine。
+>
+> 文件校验（SHA-256）：`best.onnx` `a739a0f757438c1c9c6e83c8449723d4340b23dafc91b68c8183912827b39a23`，`best.pt` `761688267d97a181e6233fc6459e084d3a96bd6f3cce6507de4290084674392c`。
+
+## 数据协议
+
+- **下行（主控→视觉）**：29 字节 IMU 四元数帧 `5A A5 | seq | t_us | q(16B) | ref_id | flags | CRC16 | 0D 0A`（CRC 覆盖前 25B）
+- **上行（视觉→主控）**：**19 字节** `A5 5A | fire | yaw_i16 | pitch_i16 | yaw_omega_i16 | pitch_omega_i16 | t_ms_u32 | CRC16 | 0D 0A`
+  - 角度：`int16 = round(rad × 10000)`，角速度：`int16 = round(rad/s × 1000)`，CRC-16/CCITT-FALSE 覆盖前 15 字节
+- 详见 `视觉上行帧格式_19字节.md` 与 `视觉串口协议_发给主控.md`
+
+## 性能参考（Jetson Xavier NX 8G，refine on，IMU 正常）
+
+### 2026-12 调优前（旧基线）
+
+| 场景 | FPS |
+|---|---|
+| USB3 + `best_cpp_640.engine` | 35 ~ 40 |
+| USB3 + `best_cpp_768.engine` | 28 ~ 33 |
+| USB2（480M）+ 30fps 限速 + 640 引擎 | 30 |
+| USB2 + 30fps 限速 + 768 引擎 | 21 ~ 28 |
+
+- trtexec 推理耗时：640 引擎 ≈ 7.13 ms，768 引擎 ≈ 9.57 ms（GPU compute mean）
+- 当时把相机 `target_fps` 固定 30：更高帧率会让 USB3 流量超出稳定范围，触发 `tegra-xusb` endpoint halt / device reset
+
+### 2026-12 调优后（80fps 目标）
+
+调优点（C++ 主程序，Python 版未改）：
+- 相机 `target_fps` 30 → 90、曝光 11000 → 5000 us（80fps 帧周期 12.5ms，曝光必须 < 周期）
+- 预处理改 OpenCV 整型快速路径（resize → copyTo 画布 → cvtColor → convertTo 1/255 → 逐行去交织成 CHW），去掉逐像素 float 循环与每帧新建 Mat
+- 检测器 pinned host 内存 + 私有 CUDA stream（`cudaMemcpyAsync` + `enqueueV3(stream)` + 流同步），替代 pageable 内存的隐式同步拷贝
+- 后处理置信度先扫最大值（空帧直接 return）、`nth_element` 取 Top-512 再排序、栈数组 `kp[4]`
+- 角点细化零堆分配（复用缓冲/固定数组）、积分图 + 固定 4 槽位、Top-3 插入选择不再 sort
+- PnP 固定尺寸 Eigen（8x3 闭式正规方程）、枚举阶段提前返回错误门限已移除、solvePnP 精修后判门限（与 Python 完全一致）
+- 取流独立线程（双缓冲 latest-frame），主线程检测；推流无客户端不编码、默认 640/quality 60、每 3 帧一次；HUD 可按需关
+- 串口 poll 复用缓冲 + `memchr`；`camera.read` 零拷贝（取流线程 clone 一次）
+- CMake 去掉 `-ffast-math`（`std::isfinite` 不能被优化掉）
+
+实测（M5 单核等价参考；Jetson NX 上 PnP≈0.5-0.8ms、refine≈4ms 级别）：refine 7/7 帧与 Python 逐像素一致（maxdiff 0.000px），PnP 7/7 有效解。
+上板需：`sudo nvpmodel -m 0 && sudo jetson_clocks`、USB3 5Gbps 链路（`lsusb -t` 看 5000M）、换好线/供电；`best.engine` 必须在本板用 `trtexec --onnx=best.onnx --fp16 --memPoolSize=workspace:1024MiB` 重建。
+
+## 开机自启动（systemd）
+
+`/etc/systemd/system/armor_vision.service`：
+
+```ini
+[Unit]
+Description=ArmorVision C++ (armor_vision)
+After=local-fs.target
+
+[Service]
+Type=simple
+User=jyu
+Group=jyu
+WorkingDirectory=/home/jyu/ArmorVision
+Environment=MVCAM_COMMON_RUNENV=/opt/MVS/lib
+Environment=LD_LIBRARY_PATH=/opt/MVS/lib/aarch64:/opt/MVS/lib
+ExecStartPre=/bin/sleep 15
+ExecStart=/home/jyu/ArmorVision/cpp/build/bin/armor_vision --port /dev/ttyTHS0 --baud 921600 --stream 8080 --onnx best.onnx --engine best_cpp_768.engine
+Restart=always
+RestartSec=5
+StandardOutput=append:/tmp/cpp768.log
+StandardError=append:/tmp/cpp768.log
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable armor_vision
+sudo systemctl start armor_vision
+```
+
+常用：`systemctl status armor_vision` / `sudo systemctl restart armor_vision` / `tail -f /tmp/cpp768.log`
+
+> 已知局限：相机 USB 链路 reset 时进程还活着但不出帧，`Restart=always` 不会触发——需要看门狗（日志长时间不更新就重启），尚未合入。
+
+## 已知问题 / 排障要点
+
+- **USB3 相机 reset**：`tegra-xusb … WARN Set TR Deq Ptr cmd failed` → `usb 2-1.x: reset SuperSpeed` → `MV_CC_GetOneFrameTimeout` 卡死 → 推流只剩最后一帧。30fps 限速能缓解；根治等换 USB3 数据线。详细见 `JETSON_DEPLOY.md`
+- **`kill -9` 会锁相机 U3V**（MVS 枚举不到，只能物理重插）；请用 `SIGTERM`/`systemctl stop`
+- **IMU STALE**：先看 `/dev/ttyTHS0` 有没有字节（`python3 -c "import serial;..."`），`good=0` 说明 C 板没发 / 波特率不对 / 线松
+- **外参 t 读错**：旧代码 `find("t_camera_to_gimbal_m")` 会先命中 `convention` 描述；已改为带引号的 key 查找
+- **EKF 整车被学歪**：`plate_da/dz` 慢变量在编号错配时会把整车模型带偏；已收紧限幅（4° / 8cm）、关闭半径学习、顶到限幅即 reset tracker
+- 更完整的排障表见 `JETSON_DEPLOY.md` 第 6 节
+
+## 相关文档
+
+- [`修改文档.md`](修改文档.md) — 相对上游的全部修改（帧率调优 + 跟踪/瞄准优化 + 文档测试）
+- [`JETSON_DEPLOY.md`](JETSON_DEPLOY.md) — 部署流程、排障、历史提交
+- [`视觉串口协议_发给主控.md`](视觉串口协议_发给主控.md) — 双向协议
+- [`视觉上行帧格式_19字节.md`](视觉上行帧格式_19字节.md) — 19 字节上行帧详解
+- [`cpp/README.md`](cpp/README.md) — C++ 构建/参数
+- [`cpp/docs/TRACKING_OPT.md`](cpp/docs/TRACKING_OPT.md) — 步兵场景跟踪/预测/弹道优化说明（改动、验证数据、调参）
+- [`cpp/docs/CHANGELOG.md`](cpp/docs/CHANGELOG.md) — 相对上游的逐文件修改记录
+- [`cpp/tests/README.md`](cpp/tests/README.md) — 纯 CPU 验证程序
+- [`deploy/README.md`](deploy/README.md) — 引擎导出与压测
+
+（本仓库是 upstream `wwyyzz111/ArmorVision` 的优化版本：Jetson Xavier NX 80fps 调优 + 步兵场景跟踪/瞄准优化。相对上游的全部修改见 [`修改文档.md`](修改文档.md) / [`cpp/docs/CHANGELOG.md`](cpp/docs/CHANGELOG.md)，跟踪/瞄准优化细节见 [`cpp/docs/TRACKING_OPT.md`](cpp/docs/TRACKING_OPT.md)。）

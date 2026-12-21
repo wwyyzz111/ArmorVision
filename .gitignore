@@ -1,0 +1,45 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments
+venv/
+env/
+.venv/
+
+# Backup directories (use wildcard so encoding never breaks the rule)
+_backup_*/
+
+# Backup files (temporary copies before edits, should not be committed)
+*.bak
+*.bak_*
+*.orig
+*~
+*.before_*
+
+# Calibration captures: recollected every time, thousands of PNGs are large
+prev_*/
+calibrate_save/
+src/Camera/capture/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+
+# C++ build (ArmorVision_CPP / cpp)
+cpp/build/
+cpp/bin/
+build/
+bin/
+*.o
+*.obj
+*.so
+*.a
+*.engine

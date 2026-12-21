@@ -1,0 +1,70 @@
+{
+  "calibrated": true,
+  "created_from_session": "D:\\qq\\xwechat_files\\wxid_fkbn3cic740a22_54e8\\msg\\file\\2026-12\\handeye_session(1).json",
+  "method": "park",
+  "sample_count": 26,
+  "camera_frame": "OpenCV camera: right, down, forward",
+  "gimbal_frame": "same frame as session R_g2b; must match runtime IMU chip axes",
+  "convention": "p_gimbal = R_camera_to_gimbal @ p_camera + t_camera_to_gimbal_m",
+  "translation_unit": "meter",
+  "R_camera_to_gimbal": [
+    [
+      0.032636359180929664,
+      -0.013820321875908093,
+      0.9993717360235284
+    ],
+    [
+      -0.9994441734921857,
+      -0.007252198495585643,
+      0.032538434035816875
+    ],
+    [
+      0.006797950568807581,
+      -0.9998781947418534,
+      -0.014049325529613438
+    ]
+  ],
+  "t_camera_to_gimbal_m": [
+    0.0836467396520123,
+    -0.04517956351309097,
+    0.04423090901353469
+  ],
+  "fixed_board_pose_gimbal": {
+    "R_target_to_base": [
+      [
+        0.3355232786550628,
+        -0.03465884307252644,
+        0.9413941226061762
+      ],
+      [
+        -0.941967524797377,
+        -0.0006595863583500667,
+        0.33570336187315675
+      ],
+      [
+        -0.01101415941697882,
+        -0.9993989841613361,
+        -0.03286881119887632
+      ]
+    ],
+    "t_target_to_base_m": [
+      0.6120742362664826,
+      0.11778121320362675,
+      -0.013229479911695142
+    ]
+  },
+  "residuals": {
+    "board_position_rms_mm": 4.484858064558161,
+    "board_position_median_mm": 2.5173186230291713,
+    "board_position_p95_mm": 9.497082392807735,
+    "board_position_max_mm": 10.810733535951266,
+    "board_rotation_rms_deg": 0.4529523573736977,
+    "board_rotation_p95_deg": 0.8471792613494917,
+    "board_rotation_max_deg": 1.0155668001951128,
+    "leave_one_out_rotation_max_deg": 0.2586156120982233,
+    "leave_one_out_translation_max_mm": 1.7096279247435184
+  },
+  "intrinsics_file": "C:\\Users\\ZhuanZ1\\Desktop\\ArmorVision\\src\\Camera\\distortionCoeffs_cameraMatrix_config.json",
+  "session_created": "2026-12-15T18:48:41",
+  "capture_time_span": 59.24564939993434
+}

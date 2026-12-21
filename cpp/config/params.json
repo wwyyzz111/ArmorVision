@@ -1,0 +1,22 @@
+{
+  "serial_port": "/dev/ttyCH9344USB0",
+  "serial_baud": 921600,
+  "use_imu": true,
+  "imu_fresh_max_age": 0.1,
+  "engine_path": "best.engine",
+  "onnx_path": "best.onnx",
+  "intrinsics_json": "src/Camera/distortionCoeffs_cameraMatrix_config.json",
+  "extrinsic_json": "src/Camera/camera_imu_extrinsic.json",
+  "show": false,
+  "max_frames": 0,
+  "camera_fps": 90,
+  "exposure_us": 5000,
+  "gain_db": 14,
+  "refine_mode": 1,
+  "stream_every": 3,
+  "enable_hud": 1,
+  "bullet_v0_mps": 0,
+  "latency_ms": 10,
+  "drag_k": 0,
+  "target_lost_s": 0.25
+}
