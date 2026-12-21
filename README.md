@@ -95,7 +95,7 @@ git clone https://gitee.com/lyc0r1s/ArmorVision.git
 cd ArmorVision
 ```
 
-> 仓库已包含 `best.pt` 与 `best.onnx`（YOLO11n-pose），**不含** TensorRT 引擎 `*.engine`（绑定 GPU 架构，需在目标板上构建，见「模型与引擎」）。
+> 仓库已包含 `best.pt` 与 `best.onnx`（YOLO11n-pose），**不含** TensorRT 引擎 `*.engine`（绑定 GPU 架构，需在目标板上构建，见「模型与引擎」）。克隆后大小约 100 MB，其中 `deploy/samples` 的 40 张实拍样本占 ~21 MB。
 
 ### 2. C++（推荐，Jetson 主力）
 
