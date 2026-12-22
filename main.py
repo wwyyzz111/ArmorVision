@@ -131,7 +131,7 @@ GAIN_DB = 14.0
 CAMERA_GAMMA = 0.7
 
 # 目标帧率。YOLO 跟不上时降到 60/90, 能少些取流排队, 但时间分辨率变差
-TARGET_FPS = 60
+TARGET_FPS = 30   # USB 链路 60fps 会溢出 -> endpoint halt/reset; 与 C++ 版一致限 30fps
 
 # 分辨率。改了之后 CAMERA_MATRIX(内参) 必须重新标定, 否则距离全错
 IMAGE_WIDTH = 1440
