@@ -14,6 +14,7 @@
 #include <NvInfer.h>
 #include <NvOnnxParser.h>
 #include <fstream>
+#include <thread>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -339,9 +340,24 @@ std::vector<BoxWithCorners> Detector::postprocess(float scale, float pad_x, floa
 
 std::vector<BoxWithCorners> Detector::detect(const cv::Mat& bgr) {
     if (!ready() || bgr.empty()) return {};
+    if (!submit(bgr)) return {};
+    std::vector<BoxWithCorners> out;
+    while (!collect_ready(out)) {
+        std::this_thread::yield();
+    }
+    return out;
+}
 
-    float scale, pad_x, pad_y;
+// ———— 异步流水（2026-12 新增）————
+//  submit: 预处理 → H2D → enqueueV3 → D2H，全部排进私有 stream，不在这里等 GPU；
+//  collect_ready: 非阻塞查询 stream（cudaStreamQuery），算完了才后处理并返回 true。
+bool Detector::submit(const cv::Mat& bgr) {
+    if (!ready() || bgr.empty() || pending_) return false;
+    float scale = 0.0f, pad_x = 0.0f, pad_y = 0.0f;
     preprocess(bgr, scale, pad_x, pad_y);
+    pending_scale_ = scale;
+    pending_pad_x_ = pad_x;
+    pending_pad_y_ = pad_y;
 
     // H2D: pinned -> device, 异步提交到私有 stream
     cudaMemcpyAsync(input_buf_, input_host_, input_size_,
@@ -350,14 +366,22 @@ std::vector<BoxWithCorners> Detector::detect(const cv::Mat& bgr) {
     if (!context_->enqueueV3(stream_)) {
         std::fprintf(stderr, "[TRT] enqueueV3 失败\n");
         cudaStreamSynchronize(stream_);
-        return {};
+        pending_ = false;
+        return false;
     }
-    // D2H: 等推理完成再拷回 pinned
+    // D2H: 排在推理后面(同 stream 隐式串行)，不在这里同步
     cudaMemcpyAsync(output_host_, output_buf_, output_size_,
                     cudaMemcpyDeviceToHost, stream_);
-    cudaStreamSynchronize(stream_);
+    pending_ = true;
+    return true;
+}
 
-    return postprocess(scale, pad_x, pad_y);
+bool Detector::collect_ready(std::vector<BoxWithCorners>& out) {
+    if (!ready() || !pending_) return false;
+    if (cudaStreamQuery(stream_) != cudaSuccess) return false;   // 还没算完
+    pending_ = false;
+    out = postprocess(pending_scale_, pending_pad_x_, pending_pad_y_);
+    return true;
 }
 
 } // namespace armor

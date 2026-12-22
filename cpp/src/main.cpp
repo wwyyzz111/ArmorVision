@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <string>
 #include <atomic>
+#include <deque>
 #include <csignal>
 #include <thread>
 #include <chrono>
@@ -336,6 +337,17 @@ int main(int argc, char** argv) {
     uint64_t cap_done = 0;         // 取流线程已取到的总帧数
     std::atomic<bool> cap_stop{false};
 
+    // ===== TensorRT 异步流水(2026-12 新增; 不碰曝光/帧率锁) =====
+    //   submit 一帧后 GPU 在后台算, 主循环立刻用"上一帧的检测框"跑 refine/PnP/EKF/瞄准,
+    //   单帧墙钟 ≈ max(推理, CPU 段) 而不是 推理 + CPU 段。
+    //   槽位 det_result = 已 collect 出来、留给下一轮 refine 用的检测框(主循环私有, 不用锁)。
+    std::vector<BoxWithCorners> det_result;
+    bool det_result_valid = false;        // det_result 里有待 refine 的框
+    bool det_inflight = false;            // 只有主循环读写: 已 submit、尚未 collect
+    // 每帧从"提交"到"被收走"的墙钟(≈ max(推理, 本轮 CPU 段)), 0.5s 窗口平均 -> prof.detect
+    std::deque<float> det_q;      // 每帧 det 墙钟 ms(提交→收回), 仅观测用
+    std::chrono::steady_clock::time_point det_submit_t;   // 上次 submit 的 tick
+
     std::thread capture_thread([&] {
         while (!g_shutdown.load() && !cap_stop.load()) {
             cv::Mat raw;
@@ -383,12 +395,45 @@ int main(int argc, char** argv) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     };
 
+    auto try_collect = [&]() -> bool {
+        if (!det_inflight) return false;
+        std::vector<BoxWithCorners> out;
+        if (!detector.collect_ready(out)) return false;
+        det_inflight = false;
+        det_result = std::move(out);
+        det_result_valid = true;
+        det_q.push_back(static_cast<float>(ms_since(det_submit_t)));
+        return true;
+    };
+
     while (!g_shutdown.load()) {
+        // —— 先非阻塞收一次 GPU 结果(大概率上一轮 CPU 段跑完时就已经收过了) ——
+        try_collect();
+
+        // —— 能提早就尽早提交当前帧: GPU 在等取流线程的 33ms 里也在算, 下一轮开头直接收 ——
+        //    (取流线程只认 cap_latest 的 clone, 拿到的是独立像素, 之后不会被动)
+        auto try_submit = [&](const cv::Mat& img) {
+            if (!det_inflight && detector.ready() && !img.empty()) {
+                det_submit_t = tick();
+                if (detector.submit(img)) det_inflight = true;
+            }
+        };
+
         // —— 等取流线程给到新帧(最多等 50ms) ——
+        //   等待期间 GPU 仍在算; 被新帧唤醒时如果忙且结果槽空着, 最多再等 ~2ms 让本次收集完成
         {
             std::unique_lock<std::mutex> lk(cap_mtx);
             cap_cv.wait_for(lk, std::chrono::milliseconds(50),
                             [&] { return cap_seq != seen_seq || g_shutdown.load(); });
+            if (cap_seq == seen_seq) continue;
+            if (det_inflight && !det_result_valid) {
+                lk.unlock();
+                for (int i = 0; i < 200 && det_inflight && !g_shutdown.load(); ++i) {
+                    if (try_collect()) break;
+                    std::this_thread::sleep_for(std::chrono::microseconds(100));
+                }
+                lk.lock();
+            }
             if (cap_seq == seen_seq) continue;
             seen_seq = cap_seq;
             frame = cap_latest.frame;
@@ -422,10 +467,33 @@ int main(int argc, char** argv) {
             }
         }
 
-        // —— 检测(TensorRT): 只读原图, 不修改像素 ——
-        auto t0 = tick();
-        auto dets = detector.detect(frame);
-        prof.detect += ms_since(t0);
+        // —— 检测(TensorRT 异步) ——
+        //   dets 是本轮要 refine/PnP 的框: 优先用上一轮已 collect 出来的 det_result;
+        //   没有(首帧/卡顿)就当场同步补一次。下方 try_submit 再把当前帧交给 GPU 后台算。
+        std::vector<BoxWithCorners> dets;
+        if (det_result_valid) {
+            dets = std::move(det_result);
+            det_result_valid = false;
+        } else {
+            // 上一轮结果没来得及收回(只在第一帧/极端卡顿时发生): 现场同步等这次检测
+            auto t0 = tick();
+            if (detector.ready()) {
+                if (!det_inflight) {
+                    // 当前帧还没提交成功(首帧 submit 前就到这里): 同步算当前帧
+                    dets = detector.detect(frame);
+                } else {
+                    while (!try_collect() && det_inflight && !g_shutdown.load())
+                        std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    if (det_result_valid) {
+                        dets = std::move(det_result);
+                        det_result_valid = false;
+                    }
+                }
+            }
+            prof.detect += ms_since(t0);
+        }
+        // 提交当前帧给 GPU(异步, 不等结果): 推理与下面整段 CPU 链路重叠
+        try_submit(frame);
 
         // —— 角点细化 + PnP ——
         std::vector<Detection> detections;
@@ -738,17 +806,28 @@ int main(int argc, char** argv) {
             frame_count = 0;
             fps_time = now;
             const double n = prof.n > 0 ? prof.n : 1;
+            // det 一栏: 异步流水下 = 提交→收回 的墙钟(含与 CPU 段的重叠), 反映这条路能不能跟上 30fps
+            float det_avg = 0.0f;
+            if (!det_q.empty()) {
+                float sum = 0.0f;
+                for (float v : det_q) sum += v;
+                det_avg = sum / static_cast<float>(det_q.size());
+            }
             std::fprintf(stderr,
                 "\r[FPS] %.1f | ms/frame: det %.1f refine %.1f pnp %.1f ekf %.1f aim %.1f "
                 "draw %.1f pub %.1f | imu=%s good=%llu bad=%llu frames=%d",
-                fps_value, prof.detect / n, prof.refine / n, prof.pnp / n,
+                fps_value, det_avg, prof.refine / n, prof.pnp / n,
                 prof.ekf / n, prof.aim / n, prof.draw / n, prof.publish / n,
                 imu_ok && imu.is_fresh(cfg.imu_fresh_max_age) ? "LIVE" : "STALE",
                 (unsigned long long)imu.good_frames(),
                 (unsigned long long)imu.bad_crc(), frames_done);
             std::fflush(stderr);
+            det_q.clear();
             prof = Breakdown{};
         }
+
+        // 循环末尾再收一次: 本轮 CPU 段跑完时 GPU 大概率已算完
+        try_collect();
 
         if (cfg.max_frames > 0 && frames_done >= cfg.max_frames) break;
     }

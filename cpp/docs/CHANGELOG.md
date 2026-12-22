@@ -1,7 +1,7 @@
 # 修改记录（相对上游 ArmorVision）
 
 本仓库基于 `https://github.com/wwyyzz111/ArmorVision`，本文档记录相对上游的**全部修改**，按三块：
-1) Jetson Xavier NX 链路性能调优（`d39b25c`，**不砍曝光 / 不放开帧率锁**）；2) 步兵场景跟踪/预测/瞄准优化；3) 文档与测试。
+1) Jetson Xavier NX 链路性能调优（`d39b25c`，**不砍曝光 / 不放开帧率锁**）；2) 步兵场景跟踪/预测/瞄准优化；3) 文档与测试；4) TensorRT 异步流水（不碰曝光/帧率锁）。
 
 > 所有改动都在 `cpp/`（C++ 版，Jetson 部署主力）；Python 版 `main.py` 保持上游原样，**两套管线目前不一致**。
 
@@ -21,6 +21,13 @@
 | `cpp/config/params.json` | 新增 `camera_fps / exposure_us / gain_db / refine_mode / stream_every / enable_hud`（**默认值 `camera_fps=30`、`exposure_us=11000`**，不改动相机曝光/限速） |
 
 实测参考（Jetson Xavier NX 8G）：调优前 28~40 fps；30 fps 限速 + 11 ms 曝光下相机出帧上限即 30 fps，单帧计算耗时按优化项逐条下降、丢帧减少（具体 ms 以真机分项日志为准）。本机（M5 单核等价）refine 7/7 帧与 Python 逐像素一致（maxdiff 0.000 px），PnP 7/7 有效解。
+
+### 1.1 TensorRT 异步流水（2026-12-22 新增，仍不碰曝光 / 帧率锁）
+
+- `cpp/include/detector.h` / `cpp/src/detector.cpp`：新增 `submit(bgr)`（预处理 + H2D + `enqueueV3(stream_)` + D2H，**不同步**）、`collect_ready(out)`（`cudaStreamQuery` 非阻塞查询，算完才做后处理）、`busy()`；`detect()` 改为 `submit` + 轮询 `collect_ready` 的同步包装，行为不变。
+- `cpp/src/main.cpp`：主循环把「提交」和「收回」拆开——拿到帧先 `submit`，本轮 refine/PnP/EKF/瞄准用上一轮已收回的 `det_result`；GPU 算当前帧时 CPU 跑整段链路；循环开头/末尾 `collect_ready` 收结果；拿不到上一轮框（首帧/卡顿）回退同步 `detect()`。**不持 `det_mtx` 嵌套取 `cap_mtx`**，无锁序死锁风险（异步路径全部在 `cap_mtx` 解锁之后）。
+- 代价：检测框比输入帧晚一帧（由 EKF 帧龄/预测补偿）；`pending_` 为真时不得重复 `submit`（私有 `det_inflight` 保证）。
+- 预期：单帧墙钟 `推理 + CPU` → `≈ max(推理, CPU)`，30 fps 相机下体现为不丢帧、帧龄变小；**fps 上限仍是 30**（相机锁 30 + 曝光 11 ms），追不上 Intel OpenVINO 60 fps 的根因是：Jetson ARM Cortex-A57 单核弱（CPU 段 10~12 ms）+ 相机 30 fps 天花板。
 
 ---
 
@@ -95,5 +102,5 @@
 1. **急停（ω 8→0 阶跃）**：首帧按旧 ω 外推，约 2.6°，6 帧内自适应 Q 拉回；要缓解可开 `OMEGA_DECAY_TAU_S`（会压低真值 ω）。
 2. **遮挡超 `LOST_TIMEOUT_S`(0.3 s)** 触发 reset，恢复首帧有 0.02~0.14 m 瞬态（5 帧内收敛）；`target_lost_s=0.25` 在该窗口临时停火。
 3. **高速切换（2→14 rad/s 阶跃）** 瞬态 1~2 帧 2~3°（无模型突变，未专门优化）。
-4. **Python 版 `main.py` 未同步** `aim_pipeline`；上板以 C++ 为准。
+4. **Python 版 `main.py` 未同步** `aim_pipeline` 与异步流水；上板以 C++ 为准。
 5. `sim` 为合成观测（无检测漏检/角点抖动/姿态误差），实机精度以炮位标定与实弹为准。

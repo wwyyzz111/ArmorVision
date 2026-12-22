@@ -58,8 +58,19 @@ public:
     // warmup: 跑一次空图，避免首帧卡顿
     void warmup();
 
-    // 检测一帧 BGR 图，返回 (框, 角点) 列表
+    // 检测一帧 BGR 图，返回 (框, 角点) 列表（同步：预处理→H2D→推理→D2H→后处理）
     std::vector<BoxWithCorners> detect(const cv::Mat& bgr);
+
+    // ———— 异步流水接口（2026-12 新增）————
+    //   submit(frame): 预处理本帧 + 把 H2D / enqueueV3 / D2H 排进私有 stream，不等 GPU；
+    //   collect_ready(out): 非阻塞查询（cudaStreamQuery）；算完了才做后处理并返回 true。
+    //   主循环拿到新帧立刻 submit，然后用"上一轮已 collect 出来的框"跑 refine/PnP/EKF/瞄准/串口：
+    //   GPU 算当前帧的同时 CPU 干整段链路，单帧墙钟 ≈ max(推理, CPU 段)。
+    //   约定：pending_（busy()）为 true 时不要再 submit（pinned 输出缓冲会被覆盖）——
+    //         先 collect_ready 取走结果；collect_ready 返回 false 只表示"还没算完"，不要当失败。
+    bool submit(const cv::Mat& bgr);
+    bool collect_ready(std::vector<BoxWithCorners>& out);
+    bool busy() const { return pending_; }
 
     bool ready() const { return engine_ != nullptr && context_ != nullptr; }
 
@@ -87,6 +98,10 @@ private:
     std::vector<const char*> out_names_;
 
     cudaStream_t stream_ = nullptr;
+
+    // 异步流水状态：pending_ = 已提交、尚未被 collect_ready 取走的那一帧
+    bool pending_ = false;
+    float pending_scale_ = 1.0f, pending_pad_x_ = 0.0f, pending_pad_y_ = 0.0f;
 
     // 预处理中间缓冲(复用, 避免逐帧分配)
     cv::Mat resized_u8_;

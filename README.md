@@ -223,6 +223,7 @@ trtexec --onnx=best_640.onnx --fp16 --memPoolSize=workspace:1024MiB --saveEngine
 - 取流独立线程（双缓冲 latest-frame），主线程检测；推流无客户端不编码、默认 640/quality 60、每 3 帧一次；HUD 可按需关
 - 串口 poll 复用缓冲 + `memchr`；`camera.read` 零拷贝（取流线程 clone 一次）
 - CMake 去掉 `-ffast-math`（`std::isfinite` 不能被优化掉）
+- **TensorRT 异步流水（2026-12 新增）**：`detector.submit()` 提交一帧后不等 GPU，主循环立刻用上一轮已收回的检测框跑 refine/PnP/EKF/瞄准，GPU 推理与 CPU 链路重叠；`collect_ready()` 用 `cudaStreamQuery` 非阻塞取结果（`detect()` 保留为同步包装）。**不动曝光 11000 us、不动 30 fps 帧率锁**——所以 fps 上限仍是 30（追不上 Intel OpenVINO 方案的 60，那是 x86 强单核 + 不锁帧相机），收益是单帧耗时从 `推理+CPU` 压到 `≈max(推理, CPU)`、不丢帧、帧龄变小
 
 实测（M5 单核等价参考；Jetson NX 上 PnP≈0.5-0.8ms、refine≈4ms 级别）：refine 7/7 帧与 Python 逐像素一致（maxdiff 0.000px），PnP 7/7 有效解。
 上板需：`sudo nvpmodel -m 0 && sudo jetson_clocks`、USB3 5Gbps 链路（`lsusb -t` 看 5000M）、换好线/供电；`best.engine` 必须在本板用 `trtexec --onnx=best.onnx --fp16 --memPoolSize=workspace:1024MiB` 重建。
