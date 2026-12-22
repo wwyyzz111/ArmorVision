@@ -262,9 +262,36 @@ int main(int argc, char** argv) {
     double prev_yaw_delta = 0.0, prev_pitch_delta = 0.0;
     double prev_delta_time = -1.0;
 
+    // —— 分段耗时统计(每 60 帧打印一次) ——
+    double tm_read_sum = 0, tm_sub_sum = 0, tm_det_sum = 0, tm_rp_sum = 0, tm_ekf_sum = 0, tm_loop_sum = 0;
+    int tm_n = 0;
+    // 异步流水线(双缓冲): 上一帧提交到的槽位 / 时间戳 / 帧
+    int prev_slot = -1;
+    double prev_ts = 0.0;
+    cv::Mat prev_frame;
+
     while (!g_shutdown.load()) {
-        if (!camera.read(frame, timestamp) || frame.empty()) {
+        const auto t_loop0 = std::chrono::steady_clock::now();
+        cv::Mat cur_frame;
+        double cur_ts = 0.0;
+        const auto t_read0 = std::chrono::steady_clock::now();
+        bool cam_ok = camera.read(cur_frame, cur_ts);
+        const double read_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_read0).count();
+        if (!cam_ok || cur_frame.empty()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            continue;
+        }
+        // 异步提交当前帧 (预处理 + H2D + 推理 + D2H 异步, 不等 GPU) -> 与上一帧相反的槽位
+        const int cur_slot = (prev_slot == 0) ? 1 : 0;
+        const auto t_sub0 = std::chrono::steady_clock::now();
+        detector.submit(cur_frame, cur_slot);
+        const double submit_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_sub0).count();
+        if (prev_slot < 0) {
+            prev_frame = cur_frame;
+            prev_ts = cur_ts;
+            prev_slot = cur_slot;
             continue;
         }
 
@@ -294,10 +321,20 @@ int main(int argc, char** argv) {
             }
         }
 
-        // 检测
-        auto dets = detector.detect(frame);
+        // 取上一帧的结果 (等它的 event 完成 + postprocess); 当前帧这时在 GPU 上算
+        const auto t_det0 = std::chrono::steady_clock::now();
+        auto dets = detector.collect(prev_slot);
+        const double det_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_det0).count();
+        // 后面所有处理都用“上一帧”的图和它的时间戳
+        frame = prev_frame;
+        timestamp = prev_ts;
+        prev_frame = cur_frame;
+        prev_ts = cur_ts;
+        prev_slot = cur_slot;
 
         // 角点细化(对齐 Python refine_corners) + PnP -> 检测列表
+        const auto t_rp0 = std::chrono::steady_clock::now();
         std::vector<Detection> detections;
         std::vector<bool> det_ok;   // 每块板 PnP 是否成功(给 HUD 用)
         std::vector<RefineInfo> refine_infos;
@@ -323,9 +360,14 @@ int main(int argc, char** argv) {
             det_ok.push_back(ok);
             if (ok && imu_ready) detections.push_back(det);
         }
+        const double rp_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_rp0).count();
 
         // EKF 更新
+        const auto t_ekf0 = std::chrono::steady_clock::now();
         const TrackResult* track_raw = tracker.update(timestamp, detections);
+        const double ekf_ms = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_ekf0).count();
 
         // 对齐 Python: IMU STALE 时内部继续预测，但不输出 track、不发角度。
         // 有 ref 时把 ref 变换标注到 track 副本上，供 aim 使用。
@@ -570,6 +612,21 @@ int main(int argc, char** argv) {
 
         frames_done++;
         frame_count++;
+        tm_read_sum += read_ms;
+        tm_sub_sum += submit_ms;
+        tm_det_sum += det_ms;
+        tm_rp_sum += rp_ms;
+        tm_ekf_sum += ekf_ms;
+        tm_loop_sum += std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - t_loop0).count();
+        if (++tm_n >= 60) {
+            std::fprintf(stderr,
+                "\n[TIME] read %.1f | submit %.1f | collect %.1f | refine+pnp %.1f | ekf %.1f | loop %.1f ms (avg of %d)\n",
+                tm_read_sum / tm_n, tm_sub_sum / tm_n, tm_det_sum / tm_n, tm_rp_sum / tm_n,
+                tm_ekf_sum / tm_n, tm_loop_sum / tm_n, tm_n);
+            tm_read_sum = tm_sub_sum = tm_det_sum = tm_rp_sum = tm_ekf_sum = tm_loop_sum = 0;
+            tm_n = 0;
+        }
         double now = monotonic_seconds();
         if (now - fps_time >= 0.5) {
             fps_value = frame_count / (now - fps_time);

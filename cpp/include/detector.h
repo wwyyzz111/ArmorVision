@@ -50,7 +50,12 @@ public:
     // 检测一帧 BGR 图，返回 (框, 角点) 列表
     std::vector<BoxWithCorners> detect(const cv::Mat& bgr);
 
-    bool ready() const { return engine_ != nullptr && context_ != nullptr; }
+    // 异步流水线(双缓冲): submit 提交一帧(预处理+H2D+推理+D2H, 不等待) -> 槽位;
+    // collect 等该槽位完成并后处理。slot 取 0/1, 调用方交替使用; 复用槽位前必须先 collect。
+    bool submit(const cv::Mat& bgr, int slot);
+    std::vector<BoxWithCorners> collect(int slot);
+
+    bool ready() const { return engine_ != nullptr && context_[0] != nullptr; }
 
 private:
     bool load_engine(const std::string& path);
@@ -58,23 +63,31 @@ private:
 
     std::unique_ptr<nvinfer1::IRuntime> runtime_;
     std::unique_ptr<nvinfer1::ICudaEngine> engine_;
-    std::unique_ptr<nvinfer1::IExecutionContext> context_;
+    static constexpr int kSlots = 2;
+    std::unique_ptr<nvinfer1::IExecutionContext> context_[kSlots];
 
     Config cfg_;
-    void* input_buf_ = nullptr;      // device
-    void* output_buf_ = nullptr;     // device
+    void* input_buf_[kSlots] = {nullptr, nullptr};    // device
+    void* output_buf_[kSlots] = {nullptr, nullptr};   // device
     size_t input_size_ = 0;
     size_t output_size_ = 0;
-    std::vector<float> input_host_;  // host 输入缓冲
-    std::vector<float> output_host_; // host 输出缓冲
+    float* input_host_[kSlots] = {nullptr, nullptr};  // pinned host
+    float* output_host_[kSlots] = {nullptr, nullptr}; // pinned host
+    void* stream_ = nullptr;                          // cudaStream_t
+    void* done_ev_[kSlots] = {nullptr, nullptr};      // cudaEvent_t
+    float slot_scale_[kSlots] = {0, 0};
+    float slot_pad_x_[kSlots] = {0, 0};
+    float slot_pad_y_[kSlots] = {0, 0};
+    const char* in_name_ = nullptr;
+    std::vector<const char*> out_names_;
     int input_w_ = 0, input_h_ = 0;  // 模型输入尺寸
     int num_outputs_ = 0;
     std::vector<int> output_dims_;   // 每个输出的元素数
 
     // 预处理: letterbox + 归一化
-    void preprocess(const cv::Mat& bgr, float& scale, float& pad_x, float& pad_y);
+    void preprocess(const cv::Mat& bgr, int slot, float& scale, float& pad_x, float& pad_y);
     // 后处理: 解析 YOLO Pose 输出
-    std::vector<BoxWithCorners> postprocess(float scale, float pad_x, float pad_y);
+    std::vector<BoxWithCorners> postprocess(int slot, float scale, float pad_x, float pad_y);
 };
 
 } // namespace armor
