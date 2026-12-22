@@ -101,8 +101,8 @@ cd build/bin
 - `--show` 显示画面（需要 GUI）
 - `--stream 8080` 启动 HTTP MJPEG 推流（浏览器打开 `http://<jetson-ip>:8080/`）
 - `--max-frames N` 跑 N 帧后退出
-- `--fps N` 相机出帧上限（默认 90；80fps 目标下别设低于 90）
-- `--exposure US` 曝光时间微秒（默认 5000；必须 < 1e6/fps）
+- `--fps N` 相机出帧上限（默认 30；**不要调高**——不限速会 USB3 溢出触发 endpoint halt / device reset）
+- `--exposure US` 曝光时间微秒（默认 11000；**不要调低**——降曝光伤识别；曝光必须 < 1e6/fps = 33ms）
 - `--gain DB` 增益（默认 14）
 - `--no-refine` 关闭角点细化（省 ~1ms/帧，精度略降，用于压测排障）
 - `--no-hud` 不画 HUD/框线（省 ~0.5ms/帧）

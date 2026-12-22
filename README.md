@@ -5,7 +5,7 @@
 仓库同时包含 **Python 版**（`main.py`）和 **C++ 版**（`cpp/`，Jetson 部署主力）。
 
 > **本仓库定位**：基于上游 [`wwyyzz111/ArmorVision`](https://github.com/wwyyzz111/ArmorVision) 的优化版本——
-> 1. **Jetson Xavier NX 帧率调优**：30 fps → **80 fps+**
+> 1. **链路性能调优**（CPU 预处理 / TensorRT 推理 / 角点细化 / PnP / 取流 / 推流）：同硬件下每帧计算耗时显著下降、丢帧减少；**不靠砍曝光或放开相机帧率锁**（曝光保持 11 ms、相机 30 fps 限速防 USB3 reset）
 > 2. **步兵场景跟踪 / 预测 / 瞄准优化**：小陀螺、急停、平移、弹丸飞行时间与下坠补偿
 >
 > 相对上游的全部修改、原理与验证数据见 **[`修改文档.md`](修改文档.md)**；细节见 [`cpp/docs/TRACKING_OPT.md`](cpp/docs/TRACKING_OPT.md)。
@@ -58,7 +58,7 @@ ArmorVision/
 
 ## 管线概览
 
-1. **取流**：海康 MV-CS016-10UC，1440×1080 BayerRG8，`target_fps=90`（2026-12 调优；原 30），曝光默认 5000 us（必须 < 1e6/fps），手动曝光/增益/Gamma、手动白平衡
+1. **取流**：海康 MV-CS016-10UC，1440×1080 BayerRG8，`target_fps=30`（限速防 USB3 endpoint halt / device reset），曝光 11000 us（真机实测，**不降曝光**——曝光必须 < 1e6/fps），手动曝光/增益/Gamma、手动白平衡
 2. **检测**：YOLO11n-pose（4 个角点 + 类别），TensorRT FP16，letterbox 640/768
 3. **角点细化**：`refine_corners` —— 4 种二值化（adaptive/otsu_inv/otsu/canny）→ 轮廓 → minAreaRect → 面积/位移/边长代价筛选，通过则用细化四边形
 4. **PnP**：解装甲板位姿 & 外法线 yaw，带重投影误差
@@ -201,7 +201,7 @@ trtexec --onnx=best_640.onnx --fp16 --memPoolSize=workspace:1024MiB --saveEngine
 
 | 场景 | FPS |
 |---|---|
-| USB3 + `best_cpp_640.engine` | 35 ~ 40 |
+| USB3 + `best_cpp_640.engine` | 35 ~ 40（当时未限速） |
 | USB3 + `best_cpp_768.engine` | 28 ~ 33 |
 | USB2（480M）+ 30fps 限速 + 640 引擎 | 30 |
 | USB2 + 30fps 限速 + 768 引擎 | 21 ~ 28 |
@@ -209,10 +209,12 @@ trtexec --onnx=best_640.onnx --fp16 --memPoolSize=workspace:1024MiB --saveEngine
 - trtexec 推理耗时：640 引擎 ≈ 7.13 ms，768 引擎 ≈ 9.57 ms（GPU compute mean）
 - 当时把相机 `target_fps` 固定 30：更高帧率会让 USB3 流量超出稳定范围，触发 `tegra-xusb` endpoint halt / device reset
 
-### 2026-12 调优后（80fps 目标）
+### 2026-12 调优后（链路性能优化）
+
+> **两条真机约束**：① 曝光保持 **11000 us** 不砍（降曝光伤识别）；② 相机帧率锁 **30 fps** 不开（不锁会 USB3 溢出触发 `tegra-xusb` endpoint halt / device reset）。
+> 实测放宽这两项只多 1~2 fps，属于换识别效果换帧率的错误方向——**已撤回**。帧率余量全部来自下列计算链路优化。
 
 调优点（C++ 主程序，Python 版未改）：
-- 相机 `target_fps` 30 → 90、曝光 11000 → 5000 us（80fps 帧周期 12.5ms，曝光必须 < 周期）
 - 预处理改 OpenCV 整型快速路径（resize → copyTo 画布 → cvtColor → convertTo 1/255 → 逐行去交织成 CHW），去掉逐像素 float 循环与每帧新建 Mat
 - 检测器 pinned host 内存 + 私有 CUDA stream（`cudaMemcpyAsync` + `enqueueV3(stream)` + 流同步），替代 pageable 内存的隐式同步拷贝
 - 后处理置信度先扫最大值（空帧直接 return）、`nth_element` 取 Top-512 再排序、栈数组 `kp[4]`
@@ -224,6 +226,7 @@ trtexec --onnx=best_640.onnx --fp16 --memPoolSize=workspace:1024MiB --saveEngine
 
 实测（M5 单核等价参考；Jetson NX 上 PnP≈0.5-0.8ms、refine≈4ms 级别）：refine 7/7 帧与 Python 逐像素一致（maxdiff 0.000px），PnP 7/7 有效解。
 上板需：`sudo nvpmodel -m 0 && sudo jetson_clocks`、USB3 5Gbps 链路（`lsusb -t` 看 5000M）、换好线/供电；`best.engine` 必须在本板用 `trtexec --onnx=best.onnx --fp16 --memPoolSize=workspace:1024MiB` 重建。
+调参详见 [`修改文档.md`](修改文档.md) 第一轮与 [`cpp/docs/TRACKING_OPT.md`](cpp/docs/TRACKING_OPT.md)。
 
 ## 开机自启动（systemd）
 
@@ -283,4 +286,4 @@ sudo systemctl start armor_vision
 - [`cpp/tests/README.md`](cpp/tests/README.md) — 纯 CPU 验证程序
 - [`deploy/README.md`](deploy/README.md) — 引擎导出与压测
 
-（本仓库是 upstream `wwyyzz111/ArmorVision` 的优化版本：Jetson Xavier NX 80fps 调优 + 步兵场景跟踪/瞄准优化。相对上游的全部修改见 [`修改文档.md`](修改文档.md) / [`cpp/docs/CHANGELOG.md`](cpp/docs/CHANGELOG.md)，跟踪/瞄准优化细节见 [`cpp/docs/TRACKING_OPT.md`](cpp/docs/TRACKING_OPT.md)。）
+（本仓库是 upstream `wwyyzz111/ArmorVision` 的优化版本：链路性能调优（不砍曝光、不放开帧率锁）+ 步兵场景跟踪/瞄准优化。相对上游的全部修改见 [`修改文档.md`](修改文档.md) / [`cpp/docs/CHANGELOG.md`](cpp/docs/CHANGELOG.md)，跟踪/瞄准优化细节见 [`cpp/docs/TRACKING_OPT.md`](cpp/docs/TRACKING_OPT.md)。）

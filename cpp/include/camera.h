@@ -15,11 +15,12 @@
 namespace armor {
 
 // 相机参数(与 HikCamera.py 顶部一致)
-// 2026-12 调优: target_fps 30 -> 90, 曝光必须 < 帧周期 (80fps 下不可超过 12.5ms)
+// 2026-12 真机约束: 曝光保持 11ms、相机帧率锁 30fps —— 降曝光伤识别, 不限速会 USB 溢出 reset。
+// 帧率提升来自 CPU/CUDA 链路优化, 不靠砍曝光或放开帧率锁。
 struct CameraParams {
-    double exposure_us = 5000.0;   // 5ms 曝光, 支持到 150fps
+    double exposure_us = 11000.0;  // 11ms 曝光(真机实测; 曝光必须 < 帧周期 33ms@30fps)
     double gain_db = 14.0;
-    int    target_fps = 90;        // 相机帧率上限(原 30 是 USB 掉链时的保守值)
+    int    target_fps = 30;        // 相机帧率上限(限速防 USB3 endpoint halt / device reset)
     int    width = IMAGE_WIDTH;
     int    height = IMAGE_HEIGHT;
     double gamma = 0.7;

@@ -60,9 +60,9 @@ struct AppConfig {
     int max_frames = 0; // 0 = 无限
 
     // —— 性能/相机参数(2026-12 调优新增, 可在 params.json 里覆盖) ——
-    double exposure_us = 5000.0;   // 曝光时间: 80fps 帧周期 12.5ms, 必须 < 帧周期
+    double exposure_us = 11000.0;  // 曝光时间(真机实测 11ms; 曝光必须 < 帧周期)
     double gain_db = 14.0;
-    int camera_fps = 90;           // 相机出帧上限(MV-CS016-10UC 1440x1080 最高 ~90fps)
+    int camera_fps = 30;           // 相机出帧上限(限速防 USB3 endpoint halt / device reset; 真实目标 30fps)
     int refine_mode = 1;           // 0=关, 1=开(默认)
     int stream_every = 3;          // 每 N 帧推一次流(0=每帧, 降低 CPU 编码负担)
     bool enable_hud = true;        // 每帧画 HUD/框线(可用 --no-hud 关闭省 CPU)

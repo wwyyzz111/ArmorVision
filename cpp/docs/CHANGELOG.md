@@ -1,26 +1,26 @@
 # 修改记录（相对上游 ArmorVision）
 
 本仓库基于 `https://github.com/wwyyzz111/ArmorVision`，本文档记录相对上游的**全部修改**，按三块：
-1) Jetson Xavier NX 80fps 帧率调优（`d39b25c`）；2) 步兵场景跟踪/预测/瞄准优化；3) 文档与测试。
+1) Jetson Xavier NX 链路性能调优（`d39b25c`，**不砍曝光 / 不放开帧率锁**）；2) 步兵场景跟踪/预测/瞄准优化；3) 文档与测试。
 
 > 所有改动都在 `cpp/`（C++ 版，Jetson 部署主力）；Python 版 `main.py` 保持上游原样，**两套管线目前不一致**。
 
 ---
 
-## 一、Jetson Xavier NX 80fps 帧率调优（上游 d39b25c 已包含）
+## 一、Jetson Xavier NX 链路性能调优（上游 d39b25c 已包含；2026-12-22 已撤回曝光/帧率锁改动）
 
 | 文件 | 改动 |
 |---|---|
-| `cpp/src/camera.cpp` | 相机 target_fps 30→90；曝光 11000→5000 us（帧周期 12.5 ms，曝光必须 < 帧周期） |
+| `cpp/src/camera.cpp` | **保持 target_fps=30、曝光 11000 us**（2026-12-22 更正：初版误改为 90 / 5000，真机证实降曝光伤识别、不限速触发 USB3 reset，且只多 1~2 fps，已撤回）；`read` 零拷贝（取流线程 clone 一次） |
 | `cpp/src/detector.cpp` | pinned host 内存 + 私有 CUDA stream（`cudaMemcpyAsync` + `enqueueV3(stream)` + 流同步）；预处理改 OpenCV 整型快速路径（resize → copyTo → cvtColor → convertTo 1/255 → 逐行去交织 CHW），去掉逐像素 float 循环；后处理置信度先扫最大值、`nth_element` 取 Top-512、栈数组 `kp[4]` |
 | `cpp/src/refine.cpp` | 角点细化零堆分配（复用缓冲/固定数组）、积分图 + 固定 4 槽位、Top-3 插入选择 |
 | `cpp/src/solve_pnp.cpp` | PnP 固定尺寸 Eigen（8x3 闭式正规方程）；枚举阶段提前返回的错误门限移除，solvePnP 精修后判门限（与 Python 一致） |
 | `cpp/src/main.cpp` | 取流独立线程 + 双缓冲 latest-frame；推流无客户端不编码、默认 640/quality 60、每 3 帧一次；HUD 可关 |
 | `cpp/src/serial.cpp` | 串口 poll 复用缓冲 + `memchr` |
 | `cpp/CMakeLists.txt` | 去掉 `-ffast-math`（`std::isfinite` 不能被优化掉） |
-| `cpp/config/params.json` | 新增 `camera_fps / exposure_us / gain_db / refine_mode / stream_every / enable_hud` |
+| `cpp/config/params.json` | 新增 `camera_fps / exposure_us / gain_db / refine_mode / stream_every / enable_hud`（**默认值 `camera_fps=30`、`exposure_us=11000`**，不改动相机曝光/限速） |
 
-实测参考（Jetson Xavier NX 8G）：调优前 28~40 fps → 调优后 80 fps 目标；本机（M5 单核等价）refine 7/7 帧与 Python 逐像素一致（maxdiff 0.000 px），PnP 7/7 有效解。
+实测参考（Jetson Xavier NX 8G）：调优前 28~40 fps；初版写的「80 fps」是目标而非实测，30 fps 限速 + 11 ms 曝光下帧率上限即相机 30 fps，单帧计算耗时按优化项逐条下降、丢帧减少（具体 ms 以真机分项日志为准）。本机（M5 单核等价）refine 7/7 帧与 Python 逐像素一致（maxdiff 0.000 px），PnP 7/7 有效解。
 
 ---
 
