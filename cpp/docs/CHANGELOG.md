@@ -20,7 +20,7 @@
 | `cpp/CMakeLists.txt` | 去掉 `-ffast-math`（`std::isfinite` 不能被优化掉） |
 | `cpp/config/params.json` | 新增 `camera_fps / exposure_us / gain_db / refine_mode / stream_every / enable_hud`（**默认值 `camera_fps=30`、`exposure_us=11000`**，不改动相机曝光/限速） |
 
-实测参考（Jetson Xavier NX 8G）：调优前 28~40 fps；初版写的「80 fps」是目标而非实测，30 fps 限速 + 11 ms 曝光下帧率上限即相机 30 fps，单帧计算耗时按优化项逐条下降、丢帧减少（具体 ms 以真机分项日志为准）。本机（M5 单核等价）refine 7/7 帧与 Python 逐像素一致（maxdiff 0.000 px），PnP 7/7 有效解。
+实测参考（Jetson Xavier NX 8G）：调优前 28~40 fps；30 fps 限速 + 11 ms 曝光下相机出帧上限即 30 fps，单帧计算耗时按优化项逐条下降、丢帧减少（具体 ms 以真机分项日志为准）。本机（M5 单核等价）refine 7/7 帧与 Python 逐像素一致（maxdiff 0.000 px），PnP 7/7 有效解。
 
 ---
 
