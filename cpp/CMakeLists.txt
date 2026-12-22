@@ -140,6 +140,7 @@ set(SOURCES
     src/main.cpp
     src/serial.cpp
     src/detector.cpp
+    src/preprocess.cu
     src/solve_pnp.cpp
     src/refine.cpp
     src/tracker.cpp

@@ -66,7 +66,8 @@ struct AppConfig {
     int camera_fps = 30;           // 相机出帧上限(限速防 USB3 endpoint halt / device reset; 真实目标 30fps)
     int refine_mode = 1;           // 0=关, 1=开(默认)
     int stream_every = 3;          // 每 N 帧推一次流(0=每帧, 降低 CPU 编码负担)
-    bool enable_hud = true;        // 每帧画 HUD/框线(可用 --no-hud 关闭省 CPU)
+    bool enable_hud = false;       // 每帧画 HUD/框线(默认关省 CPU, 调试用 --show 时再开)
+    bool preprocess_gpu = true;    // true=GPU 预处理(CUDA kernel, 省 CPU); --cpu-preprocess 回退
 
     // —— 预测瞄准/弹道参数(步兵场景: 弹丸飞行时间 + 帧龄补偿) ——
     double bullet_v0_mps = 0.0;    // 弹丸初速 m/s; 0 = 关闭弹道/飞行时间补偿(只补帧龄与处理延迟)
@@ -212,6 +213,8 @@ int main(int argc, char** argv) {
             if (v >= 0) cfg.stream_every = static_cast<int>(v);
             v = json_get_number(pj, "enable_hud", -1);
             if (v >= 0) cfg.enable_hud = (v != 0);
+            v = json_get_number(pj, "preprocess_gpu", -1);
+            if (v >= 0) cfg.preprocess_gpu = (v != 0);
             v = json_get_number(pj, "imu_fresh_max_age", -1);
             if (v > 0) cfg.imu_fresh_max_age = v;
             // —— 预测瞄准/弹道(可被 params.json 覆盖, 命令行优先级更高) ——
@@ -242,6 +245,7 @@ int main(int argc, char** argv) {
         else if (a == "--gain" && i + 1 < argc) cfg.gain_db = std::atof(argv[++i]);
         else if (a == "--no-refine") cfg.refine_mode = 0;
         else if (a == "--no-hud") cfg.enable_hud = false;
+        else if (a == "--cpu-preprocess") cfg.preprocess_gpu = false;
         else if (a == "--stream-every" && i + 1 < argc) cfg.stream_every = std::atoi(argv[++i]);
         else if (a == "--v0" && i + 1 < argc) cfg.bullet_v0_mps = std::atof(argv[++i]);
         else if (a == "--latency-ms" && i + 1 < argc) cfg.latency_ms = std::atof(argv[++i]);
@@ -273,6 +277,7 @@ int main(int argc, char** argv) {
     Detector::Config dcfg;
     dcfg.engine_path = cfg.engine_path;
     dcfg.onnx_path = cfg.onnx_path;
+    dcfg.preprocess_gpu = cfg.preprocess_gpu;
     if (!detector.init(dcfg)) {
         std::fprintf(stderr, "[FATAL] 检测器初始化失败\n");
         return 1;
@@ -302,6 +307,14 @@ int main(int argc, char** argv) {
     }
 
     std::fprintf(stderr, "[init] 视觉管线就绪\n");
+    std::fprintf(stderr,
+        "[cfg] %dx%d @ %dfps 曝光 %.0fus 增益 %.1fdb | 引擎 %s | 预处理 %s | HUD %s | 推流 %s | refine %s\n",
+        cam_params.width, cam_params.height, cam_params.target_fps,
+        cam_params.exposure_us, cam_params.gain_db, cfg.engine_path.c_str(),
+        cfg.preprocess_gpu ? "GPU" : "CPU",
+        cfg.enable_hud ? "on" : "off",
+        cfg.stream_port > 0 ? "on" : "off",
+        cfg.refine_mode >= 1 ? "on" : "off");
 
     // 6.5 HTTP MJPEG 推流(可选)
     StreamServer stream;
@@ -394,6 +407,8 @@ int main(int argc, char** argv) {
     auto ms_since = [](std::chrono::steady_clock::time_point t0) {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     };
+    double loop_ms_sum = 0.0;       // 每帧真实墙钟累加(0.5s 窗口, 看单帧总成本)
+    uint64_t last_cap_done = 0;     // 上个统计窗口的取流帧数(算相机实际送帧 fps)
 
     auto try_collect = [&]() -> bool {
         if (!det_inflight) return false;
@@ -796,6 +811,7 @@ int main(int argc, char** argv) {
 
         prof.other += ms_since(t_frame_begin) - prof.detect - prof.refine - prof.pnp -
             prof.ekf - prof.aim - prof.draw - prof.publish;
+        loop_ms_sum += ms_since(t_frame_begin);
         prof.n++;
 
         frames_done++;
@@ -803,8 +819,13 @@ int main(int argc, char** argv) {
         double now = monotonic_seconds();
         if (now - fps_time >= 0.5) {
             fps_value = frame_count / (now - fps_time);
+            const double window_s = now - fps_time;
+            const double cam_fps = (cap_done - last_cap_done) / window_s;
+            last_cap_done = cap_done;
+            const double loop_avg = prof.n > 0 ? loop_ms_sum / prof.n : 0.0;
             frame_count = 0;
             fps_time = now;
+            loop_ms_sum = 0.0;
             const double n = prof.n > 0 ? prof.n : 1;
             // det 一栏: 异步流水下 = 提交→收回 的墙钟(含与 CPU 段的重叠), 反映这条路能不能跟上 30fps
             float det_avg = 0.0f;
@@ -814,9 +835,9 @@ int main(int argc, char** argv) {
                 det_avg = sum / static_cast<float>(det_q.size());
             }
             std::fprintf(stderr,
-                "\r[FPS] %.1f | ms/frame: det %.1f refine %.1f pnp %.1f ekf %.1f aim %.1f "
+                "\r[FPS] %.1f cam=%.1f | loop %.1fms det %.1f refine %.1f pnp %.1f ekf %.1f aim %.1f "
                 "draw %.1f pub %.1f | imu=%s good=%llu bad=%llu frames=%d",
-                fps_value, det_avg, prof.refine / n, prof.pnp / n,
+                fps_value, cam_fps, loop_avg, det_avg, prof.refine / n, prof.pnp / n,
                 prof.ekf / n, prof.aim / n, prof.draw / n, prof.publish / n,
                 imu_ok && imu.is_fresh(cfg.imu_fresh_max_age) ? "LIVE" : "STALE",
                 (unsigned long long)imu.good_frames(),

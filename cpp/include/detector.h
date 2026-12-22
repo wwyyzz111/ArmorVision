@@ -30,6 +30,13 @@ typedef struct CUstream_st* cudaStream_t;
 
 namespace armor {
 
+// GPU 预处理（实现在 src/preprocess.cu，nvcc 编译）：
+// letterbox 双线性 + BGR->RGB + 除以 255 + CHW 连续平面，一次 kernel 完成。
+// src_bgr = 已 H2D 到 device 的原图 BGR（pitch 对齐），dst_chw = 模型 device 输入。
+void gpu_preprocess(const unsigned char* src_bgr, int src_w, int src_h, size_t src_pitch,
+                    float* dst_chw, int in_w, int in_h,
+                    float scale, float pad_x, float pad_y, cudaStream_t stream);
+
 // 一次检测结果: 框 + 4 角点
 struct BoxWithCorners {
     std::array<double, 4> box{0,0,0,0};     // xyxy
@@ -47,6 +54,7 @@ public:
         int max_targets = DETECTION_MAX_TARGETS;
         int num_keypoints = 4;   // YOLO Pose 输出每目标 4 个关键点
         int top_k = 512;         // 置信度 Top-K 候选数(超过则 nth_element 截断)
+        bool preprocess_gpu = true;  // true=GPU 预处理(CUDA kernel); false=CPU 预处理
     };
 
     Detector();
@@ -106,11 +114,17 @@ private:
     // 预处理中间缓冲(复用, 避免逐帧分配)
     cv::Mat resized_u8_;
     cv::Mat canvas_u8_;
-    cv::Mat rgb_u8_;
-    cv::Mat f_buf_;      // 临时: 3 通道 float
+
+    // GPU 预处理: 原图 BGR 的 device 缓冲(pitch 对齐, 按帧尺寸惰性分配)
+    unsigned char* src_device_ = nullptr;
+    size_t src_pitch_ = 0;
+    int src_dev_w_ = 0, src_dev_h_ = 0;
+    void ensure_src_buffer(int w, int h);
 
     // 预处理: letterbox + 归一化(整型快速路径) -> input_host_
     void preprocess(const cv::Mat& bgr, float& scale, float& pad_x, float& pad_y);
+    // letterbox 参数: scale / pad_x / pad_y（CPU/GPU 预处理共用）
+    void letterbox_params(int src_w, int src_h, float& scale, float& pad_x, float& pad_y);
     // 后处理: 解析 YOLO Pose 输出
     std::vector<BoxWithCorners> postprocess(float scale, float pad_x, float pad_y);
 };

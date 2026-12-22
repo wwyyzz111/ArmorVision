@@ -40,6 +40,7 @@ Detector::~Detector() {
     if (stream_) cudaStreamDestroy(stream_);
     if (input_buf_) cudaFree(input_buf_);
     if (output_buf_) cudaFree(output_buf_);
+    if (src_device_) cudaFree(src_device_);
     if (input_host_) cudaFreeHost(input_host_);
     if (output_host_) cudaFreeHost(output_host_);
 }
@@ -169,8 +170,6 @@ bool Detector::init(const Config& cfg) {
 
     canvas_u8_.create(input_h_, input_w_, CV_8UC3);
     canvas_u8_.setTo(cv::Scalar(114, 114, 114));
-    rgb_u8_.create(input_h_, input_w_, CV_8UC3);
-    f_buf_.create(input_h_, input_w_, CV_32FC3);
 
     // 绑定 tensor 地址一次(engine 不变就无需每帧重绑)
     context_->setTensorAddress(in_name_, input_buf_);
@@ -191,14 +190,20 @@ void Detector::warmup() {
     detect(dummy);
 }
 
-void Detector::preprocess(const cv::Mat& bgr, float& scale, float& pad_x, float& pad_y) {
-    const int w = bgr.cols, h = bgr.rows;
-    // letterbox: 等比缩放 + 居中
-    scale = std::min(static_cast<float>(input_w_) / w, static_cast<float>(input_h_) / h);
-    const int new_w = static_cast<int>(w * scale);
-    const int new_h = static_cast<int>(h * scale);
+void Detector::letterbox_params(int src_w, int src_h, float& scale, float& pad_x, float& pad_y) {
+    // letterbox: 等比缩放 + 居中（先缩放，不足的部分上下/左右补灰 114）
+    scale = std::min(static_cast<float>(input_w_) / src_w, static_cast<float>(input_h_) / src_h);
+    const int new_w = static_cast<int>(src_w * scale);
+    const int new_h = static_cast<int>(src_h * scale);
     pad_x = (input_w_ - new_w) / 2.0f;
     pad_y = (input_h_ - new_h) / 2.0f;
+}
+
+void Detector::preprocess(const cv::Mat& bgr, float& scale, float& pad_x, float& pad_y) {
+    const int w = bgr.cols, h = bgr.rows;
+    letterbox_params(w, h, scale, pad_x, pad_y);
+    const int new_w = static_cast<int>(w * scale);
+    const int new_h = static_cast<int>(h * scale);
 
     // 1) 缩放到 new_w x new_h (INTER_LINEAR 对比 INTER_AREA 在 2x 下采样时快很多)
     cv::resize(bgr, resized_u8_, cv::Size(new_w, new_h), 0, 0, cv::INTER_LINEAR);
@@ -207,31 +212,43 @@ void Detector::preprocess(const cv::Mat& bgr, float& scale, float& pad_x, float&
     const int px = static_cast<int>(pad_x);
     const int py = static_cast<int>(pad_y);
     if (px > 0 || py > 0 || new_w < input_w_ || new_h < input_h_) {
-        // 只需填充 padding 区域; 为简单起见整块填充(768x768x3 memset 极便宜)
         canvas_u8_.setTo(cv::Scalar(114, 114, 114));
     }
     resized_u8_.copyTo(canvas_u8_(cv::Rect(px, py, new_w, new_h)));
 
-    // 3) BGR -> RGB (只做一次, 整块 768x768 cvtColor 很快)
-    cv::cvtColor(canvas_u8_, rgb_u8_, cv::COLOR_BGR2RGB);
-
-    // 4) uint8 -> float32 ×(1/255): convertTo 走 SIMD (NEON), 比逐像素循环快一个数量级
-    rgb_u8_.convertTo(f_buf_, CV_32FC3, 1.0f / 255.0f);
-
-    // 5) 去交织成 CHW 三个连续平面。逐行手写三通道交错搬运, 一次遍历 ~59 万像素。
+    // 3) BGR -> RGB + /255 + 去交织 CHW 合并成一次遍历
+    //    (省掉 cv::cvtColor + convertTo 两次全图遍历, ARM 单核上约省 2ms)
     const int plane = input_w_ * input_h_;
     float* dst0 = input_host_;
     float* dst1 = input_host_ + plane;
     float* dst2 = input_host_ + 2 * plane;
+    constexpr float inv255 = 1.0f / 255.0f;
     for (int y = 0; y < input_h_; ++y) {
-        const float* src = f_buf_.ptr<float>(y);
+        const unsigned char* src = canvas_u8_.ptr<unsigned char>(y);
         const int row = y * input_w_;
         for (int x = 0; x < input_w_; ++x) {
-            dst0[row + x] = src[3 * x + 0];
-            dst1[row + x] = src[3 * x + 1];
-            dst2[row + x] = src[3 * x + 2];
+            const unsigned char* p = src + 3 * x;
+            dst0[row + x] = static_cast<float>(p[2]) * inv255;  // R
+            dst1[row + x] = static_cast<float>(p[1]) * inv255;  // G
+            dst2[row + x] = static_cast<float>(p[0]) * inv255;  // B
         }
     }
+}
+
+void Detector::ensure_src_buffer(int w, int h) {
+    if (src_device_ && src_dev_w_ == w && src_dev_h_ == h) return;
+    if (src_device_) { cudaFree(src_device_); src_device_ = nullptr; }
+    // 原图 BGR 3 通道 uchar，按 pitch 对齐分配（cudaMemcpy2DAsync 用）
+    if (cudaMallocPitch(reinterpret_cast<void**>(&src_device_), &src_pitch_,
+                        static_cast<size_t>(w) * 3, static_cast<size_t>(h)) != cudaSuccess) {
+        std::fprintf(stderr, "[TRT] GPU 预处理: 原图 device 缓冲分配失败, 回退 CPU\n");
+        src_device_ = nullptr;
+        src_pitch_ = 0;
+        src_dev_w_ = src_dev_h_ = 0;
+        return;
+    }
+    src_dev_w_ = w;
+    src_dev_h_ = h;
 }
 
 std::vector<BoxWithCorners> Detector::postprocess(float scale, float pad_x, float pad_y) {
@@ -354,15 +371,35 @@ std::vector<BoxWithCorners> Detector::detect(const cv::Mat& bgr) {
 bool Detector::submit(const cv::Mat& bgr) {
     if (!ready() || bgr.empty() || pending_) return false;
     float scale = 0.0f, pad_x = 0.0f, pad_y = 0.0f;
-    preprocess(bgr, scale, pad_x, pad_y);
+    letterbox_params(bgr.cols, bgr.rows, scale, pad_x, pad_y);
     pending_scale_ = scale;
     pending_pad_x_ = pad_x;
     pending_pad_y_ = pad_y;
 
-    // H2D: pinned -> device, 异步提交到私有 stream
-    cudaMemcpyAsync(input_buf_, input_host_, input_size_,
-                    cudaMemcpyHostToDevice, stream_);
-    // 推理(TRT 在 stream_ 上排队, 前面 H2D 先完成)
+    if (cfg_.preprocess_gpu) {
+        ensure_src_buffer(bgr.cols, bgr.rows);
+        if (src_device_) {
+            // 1) H2D: 原图 BGR -> device（pitch 对齐, DMA 不占 CPU）
+            cudaMemcpy2DAsync(src_device_, src_pitch_, bgr.data, bgr.step,
+                              static_cast<size_t>(bgr.cols) * 3, bgr.rows,
+                              cudaMemcpyHostToDevice, stream_);
+            // 2) kernel: 原图 device -> input_buf_(CHW float, 直接是模型输入)
+            gpu_preprocess(src_device_, bgr.cols, bgr.rows, src_pitch_,
+                           static_cast<float*>(input_buf_), input_w_, input_h_,
+                           scale, pad_x, pad_y, stream_);
+        } else {
+            // device 缓冲分配失败 -> 回退 CPU 预处理
+            preprocess(bgr, scale, pad_x, pad_y);
+            cudaMemcpyAsync(input_buf_, input_host_, input_size_,
+                            cudaMemcpyHostToDevice, stream_);
+        }
+    } else {
+        preprocess(bgr, scale, pad_x, pad_y);
+        cudaMemcpyAsync(input_buf_, input_host_, input_size_,
+                        cudaMemcpyHostToDevice, stream_);
+    }
+
+    // 推理(TRT 在 stream_ 上排队, 前面 H2D/kernel 先完成)
     if (!context_->enqueueV3(stream_)) {
         std::fprintf(stderr, "[TRT] enqueueV3 失败\n");
         cudaStreamSynchronize(stream_);

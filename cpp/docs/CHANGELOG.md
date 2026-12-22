@@ -29,6 +29,14 @@
 - 代价：检测框比输入帧晚一帧（由 EKF 帧龄/预测补偿）；`pending_` 为真时不得重复 `submit`（私有 `det_inflight` 保证）。
 - 预期：单帧墙钟 `推理 + CPU` → `≈ max(推理, CPU)`，30 fps 相机下体现为不丢帧、帧龄变小；**fps 上限仍是 30**（相机锁 30 + 曝光 11 ms），追不上 Intel OpenVINO 60 fps 的根因是：Jetson ARM Cortex-A57 单核弱（CPU 段 10~12 ms）+ 相机 30 fps 天花板。
 
+### 1.2 GPU 预处理 + HUD 默认关 + 真机诊断（2026-12-22 新增，仍不碰曝光 / 帧率锁）
+
+- `cpp/src/preprocess.cu`（新增）：`letterbox_bgr2rgb_chw_kernel`，一次 kernel 完成 letterbox 双线性 + BGR→RGB + /255 + CHW；host 包装 `gpu_preprocess()`。
+- `cpp/include/detector.h` / `cpp/src/detector.cpp`：`Config.preprocess_gpu`（默认 true）；`src_device_` 原图 device 缓冲（`cudaMallocPitch` 惰性分配）；`submit()` 分流 GPU/CPU——GPU 路径 `cudaMemcpy2DAsync(H2D 原图) + kernel(直接写模型 device 输入)`，不再经 `input_host_`；CPU 回退路径把 `cvtColor + convertTo + 去交织` 合并成一次遍历。
+- `cpp/src/main.cpp`：`enable_hud` 默认改 false；`--cpu-preprocess` 回退开关、`preprocess_gpu` 配置项；启动打印实际生效参数；`[FPS]` 行新增 `cam=`（相机实际送帧）与 `loop`（单帧墙钟 ms）。
+- `cpp/scripts/bench_jetson.sh`（新增）：真机一键满频→查 USB3→编译→GPU/CPU 预处理各跑 N 秒→汇总。
+- 原因：CPU 段（预处理 6~10ms + HUD 3~6ms）是 ARM 单核上逼近 33ms 帧预算的主因；预处理搬 GPU 后 CPU 只剩 memcpy 命令 + kernel launch（<0.2ms）。
+
 ---
 
 ## 二、步兵场景跟踪 / 预测 / 瞄准优化（本仓库新增）

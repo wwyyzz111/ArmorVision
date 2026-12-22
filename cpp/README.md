@@ -151,6 +151,7 @@ MVS SDK 是**可选（可加）依赖**：
 - PnP 枚举朝向表在启动时预计算，运行时每帧只做向量乘。
 - EKF 全程 Eigen 静态矩阵（8x8），无动态分配。
 - **TensorRT 异步流水**：`Detector::submit()` 只排队（预处理 → H2D → `enqueueV3` → D2H）不等待，`collect_ready()` 用 `cudaStreamQuery` 非阻塞收结果；`main.cpp` 主循环用「上一帧收回的检测框」做本帧 refine/PnP/EKF/瞄准，GPU 与 CPU 重叠。`detect()` 仍是同步包装，老调用方式不受影响。**不碰曝光/帧率锁**（30 fps 上限不变）。
+- **GPU 预处理**：`src/preprocess.cu` 一次 kernel 完成 letterbox 双线性 + BGR→RGB + /255 + CHW（`--cpu-preprocess` 回退 CPU）；HUD 默认关；`[FPS]` 日志含 `cam=`/`loop`。真机一键：`bash scripts/bench_jetson.sh`。
 
 ## 尚未完成 / 需在目标机补全
 
