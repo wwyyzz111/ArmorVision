@@ -4,14 +4,21 @@
 // ============================================================================
 
 #include "solve_pnp.h"
+#include "thread_pool.h"
 
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 
 namespace armor {
+
+// PnP 朝向枚举是否启用线程池并行(默认关: 实测并行慢于串行, 见 enumerate_yaw 注释)
+static std::atomic<bool> g_pnp_parallel_enabled{false};
+bool pnp_set_parallel_enabled(bool enable) { g_pnp_parallel_enabled.store(enable); return enable; }
+bool pnp_parallel_enabled() { return g_pnp_parallel_enabled.load(); }
 
 // ———— 全局内参/外参单例 ————
 static Intrinsics g_intrinsics;
@@ -155,50 +162,21 @@ static void least_squares_plan(const std::array<cv::Point2f, 4>& ideal,
     translation_pinv = K.inverse() * pinv;
 }
 
-PnPSolution solve_armor(const std::vector<cv::Point2f>& image_points) {
-    PnPSolution result;
-    if (image_points.size() != 4) return result;
-    const auto& intr = Intrinsics::instance();
-    if (!intr.loaded) return result;
+// ———— 枚举段: [k0, k1) 范围内找局部最优(纯计算, 可在线程池并行) ————
+struct EnumBest {
+    double error = 1e30;
+    int idx = -1;
+    Vec3 translation = Vec3::Zero();
+};
 
-    // 1) 去畸变: 用固定 1x4 矩阵 + 内部缓存, 不复用 cv::Mat 临时
-    std::array<cv::Point2f, 4> ideal;
-    {
-        cv::Mat pts_in(1, 4, CV_32FC2);
-        for (int i = 0; i < 4; ++i)
-            pts_in.at<cv::Vec2f>(0, i) = cv::Vec2f(image_points[i].x, image_points[i].y);
-        static cv::Mat K_cv, D_cv;
-        static bool init = false;
-        if (!init) {
-            K_cv = cv::Mat(3, 3, CV_64F);
-            for (int r = 0; r < 3; ++r)
-                for (int c = 0; c < 3; ++c) K_cv.at<double>(r, c) = intr.K(r, c);
-            D_cv = cv::Mat(1, 5, CV_64F);
-            for (int i = 0; i < 5; ++i) D_cv.at<double>(0, i) = intr.D[i];
-            init = true;
-        }
-        cv::Mat ideal_cv;
-        cv::undistortPoints(pts_in, ideal_cv, K_cv, D_cv, cv::noArray(), K_cv);
-        for (int i = 0; i < 4; ++i)
-            ideal[i] = cv::Point2f(ideal_cv.at<cv::Vec2f>(0, i)[0],
-                                   ideal_cv.at<cv::Vec2f>(0, i)[1]);
-    }
-
-    // 2) 预计算 translation_pinv (3x8)
-    Eigen::Matrix<double, 3, 8> translation_pinv;
-    least_squares_plan(ideal, translation_pinv);
-
-    static YawPoseTable table = build_yaw_poses(intr.K);
-    const size_t n_poses = table.rotations.size();
-    if (n_poses == 0) return result;
-
-    // 3) 枚举所有朝向, 算重投影误差 (181 个朝向, 全部固定大小 Eigen, 无堆分配)
-    const auto& obj = object_points();
-    double best_error = 1e30;
-    int best_idx = -1;
-    Vec3 best_translation = Vec3::Zero();
-
-    for (size_t k = 0; k < n_poses; ++k) {
+static void enum_segment(const YawPoseTable& table,
+                         const std::array<cv::Point2f, 4>& ideal,
+                         const Eigen::Matrix<double, 3, 8>& translation_pinv,
+                         int k0, int k1, EnumBest& out) {
+    const int n_poses = (int)table.rotations.size();
+    if (k1 > n_poses) k1 = n_poses;
+    EnumBest best;
+    for (int k = k0; k < k1; ++k) {
         const auto& proj = table.projected[k];
         Eigen::Matrix<double, 8, 1> rhs;
         for (int i = 0; i < 4; ++i) {
@@ -225,19 +203,99 @@ PnPSolution solve_armor(const std::vector<cv::Point2f>& image_points) {
         const double mean_err = sum_err * 0.25;
         // 外法线必须朝向相机: R 第一列点乘 translation < 0
         if (table.rotations[k].col(0).dot(translation) >= 0.0) continue;
-        if (mean_err < best_error) {
-            best_error = mean_err;
-            best_idx = static_cast<int>(k);
-            best_translation = translation;
+        if (mean_err < best.error) {
+            best.error = mean_err;
+            best.idx = k;
+            best.translation = translation;
         }
     }
-    if (best_idx < 0) return result;
+    out = best;
+}
 
-    // NOTE: 与 Python 保持一致 —— 枚举阶段不做误差门限提前返回!
-    // 枚举只搜 yaw, 板子带几度滚转/俯仰时枚举解误差本来就可能 > 2px,
-    // 必须交给 solvePnP 精修后再判门限(之前加的提前 return 会把大量有效解误杀)。
-    Mat3 R_best = table.rotations[best_idx];
-    Vec3 t_best = best_translation;
+// 枚举全部朝向: 串行或在线程池里分段并行, 归并规则与串行严格一致
+// (error 更小者优先; error 相等取 idx 更小者 —— 与串行 `<` 的语义一致)
+static EnumBest enumerate_yaw(const YawPoseTable& table,
+                              const std::array<cv::Point2f, 4>& ideal,
+                              const Eigen::Matrix<double, 3, 8>& translation_pinv,
+                              ThreadPool* pool) {
+    const int n_poses = (int)table.rotations.size();
+    EnumBest best;
+    if (n_poses <= 0) return best;
+
+    // 2026-12 实测(NX 6CORE, 181 朝向): 单次枚举 ~0.7ms, 并行(6 段)反而 ~1.9ms/次
+    //   —— 线程唤醒+归并开销 > 枚举计算量。所以默认走串行, 只有调用方显式要求
+    //   大任务(比如 FUTURE: 多框框间并行)才启用; 语义与串行完全一致。
+    if (!pool || pool->threads() <= 1 || n_poses < 32 || !g_pnp_parallel_enabled.load()) {
+        enum_segment(table, ideal, translation_pinv, 0, n_poses, best);
+        return best;
+    }
+
+    int n_threads = pool->threads();
+    int seg = std::max(1, std::min(n_threads, n_poses / 16));
+    std::vector<EnumBest> parts((size_t)seg);
+    pool->parallel_for(seg, [&](int s) {
+        const int k0 = (int)((long long)n_poses * s / seg);
+        const int k1 = (int)((long long)n_poses * (s + 1) / seg);
+        enum_segment(table, ideal, translation_pinv, k0, k1, parts[(size_t)s]);
+    });
+
+    for (const auto& p : parts) {
+        if (p.idx < 0) continue;
+        if (p.error < best.error ||
+            (p.error == best.error && (best.idx < 0 || p.idx < best.idx))) {
+            best = p;
+        }
+    }
+    return best;
+}
+
+// ———— 公共实现: 去畸变 + 枚举 + solvePnP 精修 ————
+// thread_local 内参 cv::Mat / 朝向表: 并行时每线程一份, 避免 static 共享竞争
+static PnPSolution solve_armor_impl(const std::vector<cv::Point2f>& image_points,
+                                    ThreadPool* pool) {
+    PnPSolution result;
+    if (image_points.size() != 4) return result;
+    const auto& intr = Intrinsics::instance();
+    if (!intr.loaded) return result;
+
+    // 1) 去畸变
+    std::array<cv::Point2f, 4> ideal;
+    {
+        cv::Mat pts_in(1, 4, CV_32FC2);
+        for (int i = 0; i < 4; ++i)
+            pts_in.at<cv::Vec2f>(0, i) = cv::Vec2f(image_points[i].x, image_points[i].y);
+        thread_local cv::Mat K_cv, D_cv;
+        if (K_cv.empty()) {
+            K_cv = cv::Mat(3, 3, CV_64F);
+            for (int r = 0; r < 3; ++r)
+                for (int c = 0; c < 3; ++c) K_cv.at<double>(r, c) = intr.K(r, c);
+            D_cv = cv::Mat(1, 5, CV_64F);
+            for (int i = 0; i < 5; ++i) D_cv.at<double>(0, i) = intr.D[i];
+        }
+        cv::Mat ideal_cv;
+        cv::undistortPoints(pts_in, ideal_cv, K_cv, D_cv, cv::noArray(), K_cv);
+        for (int i = 0; i < 4; ++i)
+            ideal[i] = cv::Point2f(ideal_cv.at<cv::Vec2f>(0, i)[0],
+                                   ideal_cv.at<cv::Vec2f>(0, i)[1]);
+    }
+
+    // 2) 预计算 translation_pinv (3x8)
+    Eigen::Matrix<double, 3, 8> translation_pinv;
+    least_squares_plan(ideal, translation_pinv);
+
+    thread_local YawPoseTable* table_ptr = nullptr;
+    if (!table_ptr) table_ptr = new YawPoseTable(build_yaw_poses(intr.K));
+    const YawPoseTable& table = *table_ptr;
+    if (table.rotations.empty()) return result;
+
+    // 3) 枚举所有朝向(并行版由调用方传 pool)
+    EnumBest best = enumerate_yaw(table, ideal, translation_pinv, pool);
+    if (best.idx < 0) return result;
+
+    const auto& obj = object_points();
+    double best_error = best.error;
+    Mat3 R_best = table.rotations[best.idx];
+    Vec3 t_best = best.translation;
 
     // 5) solvePnP 精修(对应 _refine)
     cv::Mat obj_cv(4, 1, CV_64FC3), img_cv(4, 1, CV_64FC2);
@@ -245,7 +303,7 @@ PnPSolution solve_armor(const std::vector<cv::Point2f>& image_points) {
         obj_cv.at<cv::Vec3d>(i, 0) = cv::Vec3d(obj[i][0], obj[i][1], obj[i][2]);
         img_cv.at<cv::Vec2d>(i, 0) = cv::Vec2d(image_points[i].x, image_points[i].y);
     }
-    static cv::Mat K_cv_s, D_cv_s;
+    thread_local cv::Mat K_cv_s, D_cv_s;
     if (K_cv_s.empty()) {
         K_cv_s = cv::Mat(3, 3, CV_64F);
         for (int r = 0; r < 3; ++r)
@@ -256,8 +314,7 @@ PnPSolution solve_armor(const std::vector<cv::Point2f>& image_points) {
     cv::Mat R_cv(3, 3, CV_64F);
     for (int r = 0; r < 3; ++r)
         for (int c = 0; c < 3; ++c) R_cv.at<double>(r, c) = R_best(r, c);
-    cv::Mat rvec, rvec_init;
-    cv::Mat tvec(3, 1, CV_64F);
+    cv::Mat rvec, tvec(3, 1, CV_64F);
     cv::Mat rvec_out;
     {
         cv::Mat rvec_out_tmp;
@@ -317,15 +374,20 @@ PnPSolution solve_armor(const std::vector<cv::Point2f>& image_points) {
     return result;
 }
 
-bool build_detection(const std::vector<cv::Point2f>& corners,
-                     const Mat3* rotation_to_ref, const Vec3* translation_to_ref,
-                     Detection& out) {
-    if (corners.size() != 4) return false;
-    if (quad_area(corners) < MIN_QUAD_AREA_PX) return false;
+PnPSolution solve_armor(const std::vector<cv::Point2f>& image_points) {
+    return solve_armor_impl(image_points, nullptr);
+}
 
-    auto sol = solve_armor(corners);
+PnPSolution solve_armor_parallel(const std::vector<cv::Point2f>& image_points,
+                                 ThreadPool* pool) {
+    return solve_armor_impl(image_points, pool);
+}
+
+// ———— 公共: 解算结果 -> EKF 检测 ————
+static bool finish_detection(const PnPSolution& sol,
+                             const Mat3* rotation_to_ref, const Vec3* translation_to_ref,
+                             Detection& out) {
     if (!sol.valid) return false;
-
     Mat3 R_armor2ekf = to_ekf_rotation(sol.R);
     Vec3 position = to_ekf_axis(sol.t);
 
@@ -340,6 +402,25 @@ bool build_detection(const std::vector<cv::Point2f>& corners,
     out.yaw = yaw;
     out.error_px = sol.mean_error_px;
     return true;
+}
+
+bool build_detection(const std::vector<cv::Point2f>& corners,
+                     const Mat3* rotation_to_ref, const Vec3* translation_to_ref,
+                     Detection& out) {
+    if (corners.size() != 4) return false;
+    if (quad_area(corners) < MIN_QUAD_AREA_PX) return false;
+    auto sol = solve_armor(corners);
+    return finish_detection(sol, rotation_to_ref, translation_to_ref, out);
+}
+
+bool build_detection_parallel(const std::vector<cv::Point2f>& corners,
+                              const Mat3* rotation_to_ref, const Vec3* translation_to_ref,
+                              ThreadPool* pool,
+                              Detection& out) {
+    if (corners.size() != 4) return false;
+    if (quad_area(corners) < MIN_QUAD_AREA_PX) return false;
+    auto sol = solve_armor_parallel(corners, pool);
+    return finish_detection(sol, rotation_to_ref, translation_to_ref, out);
 }
 
 } // namespace armor

@@ -12,6 +12,8 @@
 #include "aim.h"
 #include "refine.h"
 #include "serial.h"
+#include "thread_pool.h"
+#include <cuda_runtime.h>
 
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgproc.hpp>
@@ -68,6 +70,8 @@ struct AppConfig {
     int stream_every = 3;          // 每 N 帧推一次流(0=每帧, 降低 CPU 编码负担)
     bool enable_hud = false;       // 每帧画 HUD/框线(默认关省 CPU, 调试用 --show 时再开)
     bool preprocess_gpu = true;    // true=GPU 预处理(CUDA kernel, 省 CPU); --cpu-preprocess 回退
+    int refine_gpu = 0;            // 0/1: refine 的 4 路二值化+闭运算走 CUDA kernel(默认关, --refine-gpu 开)
+    int threads = 0;               // CPU 段线程池大小; 0 = 自动(硬件并发数, NX 上 6)
 
     // —— 预测瞄准/弹道参数(步兵场景: 弹丸飞行时间 + 帧龄补偿) ——
     double bullet_v0_mps = 0.0;    // 弹丸初速 m/s; 0 = 关闭弹道/飞行时间补偿(只补帧龄与处理延迟)
@@ -215,6 +219,10 @@ int main(int argc, char** argv) {
             if (v >= 0) cfg.enable_hud = (v != 0);
             v = json_get_number(pj, "preprocess_gpu", -1);
             if (v >= 0) cfg.preprocess_gpu = (v != 0);
+            v = json_get_number(pj, "refine_gpu", -1);
+            if (v >= 0) cfg.refine_gpu = (v != 0) ? 1 : 0;
+            v = json_get_number(pj, "threads", -1);
+            if (v >= 0) cfg.threads = static_cast<int>(v);
             v = json_get_number(pj, "imu_fresh_max_age", -1);
             if (v > 0) cfg.imu_fresh_max_age = v;
             // —— 预测瞄准/弹道(可被 params.json 覆盖, 命令行优先级更高) ——
@@ -246,6 +254,8 @@ int main(int argc, char** argv) {
         else if (a == "--no-refine") cfg.refine_mode = 0;
         else if (a == "--no-hud") cfg.enable_hud = false;
         else if (a == "--cpu-preprocess") cfg.preprocess_gpu = false;
+        else if (a == "--refine-gpu") cfg.refine_gpu = 1;
+        else if (a == "--threads" && i + 1 < argc) cfg.threads = std::atoi(argv[++i]);
         else if (a == "--stream-every" && i + 1 < argc) cfg.stream_every = std::atoi(argv[++i]);
         else if (a == "--v0" && i + 1 < argc) cfg.bullet_v0_mps = std::atof(argv[++i]);
         else if (a == "--latency-ms" && i + 1 < argc) cfg.latency_ms = std::atof(argv[++i]);
@@ -284,6 +294,12 @@ int main(int argc, char** argv) {
     }
     detector.warmup();
 
+    // 3.5 CPU 段线程池(6 核吃满: refine 按框/按通道并行 + PnP 181 朝向分段并行)
+    ThreadPool pool(cfg.threads);
+    if (cfg.refine_gpu) refine_set_gpu_enabled(true);
+    std::fprintf(stderr, "[pool] CPU 线程池 %d 线程 | refine GPU %s\n",
+                 pool.threads(), cfg.refine_gpu ? "on" : "off");
+
     // 4. 跟踪器
     ArmorTracker tracker;
     FireArbiter fire_arbiter;
@@ -307,14 +323,15 @@ int main(int argc, char** argv) {
     }
 
     std::fprintf(stderr, "[init] 视觉管线就绪\n");
-    std::fprintf(stderr,
-        "[cfg] %dx%d @ %dfps 曝光 %.0fus 增益 %.1fdb | 引擎 %s | 预处理 %s | HUD %s | 推流 %s | refine %s\n",
+    std::fprintf(stderr, "[cfg] %dx%d @ %dfps 曝光 %.0fus 增益 %.1fdb | 引擎 %s | 预处理 %s | HUD %s | 推流 %s | refine %s%s | 并行 %s\n",
         cam_params.width, cam_params.height, cam_params.target_fps,
         cam_params.exposure_us, cam_params.gain_db, cfg.engine_path.c_str(),
         cfg.preprocess_gpu ? "GPU" : "CPU",
         cfg.enable_hud ? "on" : "off",
         cfg.stream_port > 0 ? "on" : "off",
-        cfg.refine_mode >= 1 ? "on" : "off");
+        cfg.refine_mode >= 1 ? "on" : "off",
+        cfg.refine_gpu ? "+CUDA" : "",
+        cfg.threads > 0 ? "explicit" : "auto");
 
     // 6.5 HTTP MJPEG 推流(可选)
     StreamServer stream;
@@ -342,13 +359,34 @@ int main(int argc, char** argv) {
     struct FramePacket {
         cv::Mat frame;
         double timestamp = 0.0;
+        int slot = -1;             // 位于哪个 pinned 槽(检测器在用则不可覆盖)
     };
+    // 双槽 pinned host 内存: 取流线程把相机 → pinned 直接转换/拷贝(零额外中转),
+    // 检测器 submit_raw 直接从 pinned H2D(零拷贝), 主线程 refine/EKF 也直接读它。
+    // 某槽在"检测器 H2D 未完成"前不可被取流线程改写: 主循环提交/收回时打标记。
+    unsigned char* pin_buf[2] = {nullptr, nullptr};
+    const int pin_w = cam_params.width, pin_h = cam_params.height;
+    const size_t pin_bytes = (size_t)pin_w * pin_h * 3;
+    bool pin_ok = false;
+    {
+        if (cudaMallocHost(reinterpret_cast<void**>(&pin_buf[0]), pin_bytes) == cudaSuccess &&
+            cudaMallocHost(reinterpret_cast<void**>(&pin_buf[1]), pin_bytes) == cudaSuccess) {
+            pin_ok = true;
+        } else {
+            if (pin_buf[0]) { cudaFreeHost(pin_buf[0]); pin_buf[0] = nullptr; }
+            if (pin_buf[1]) { cudaFreeHost(pin_buf[1]); pin_buf[1] = nullptr; }
+            std::fprintf(stderr, "[mem] pinned 双槽分配失败, 回退 cv::Mat 拷贝路径\n");
+        }
+    }
     std::mutex cap_mtx;
     std::condition_variable cap_cv;
     FramePacket cap_latest;
     uint64_t cap_seq = 0;          // 每取到一帧 +1
     uint64_t cap_done = 0;         // 取流线程已取到的总帧数
     std::atomic<bool> cap_stop{false};
+    // 槽占用标记: 取流线程写槽前必须等 !slot_busy[s]; 主循环在 submit_raw 后置忙,
+    // collect_ready 收回(或同步回退)后置闲。
+    std::atomic<bool> slot_busy[2] = {{false}, {false}};
 
     // ===== TensorRT 异步流水(2026-12 新增; 不碰曝光/帧率锁) =====
     //   submit 一帧后 GPU 在后台算, 主循环立刻用"上一帧的检测框"跑 refine/PnP/EKF/瞄准,
@@ -362,6 +400,7 @@ int main(int argc, char** argv) {
     std::chrono::steady_clock::time_point det_submit_t;   // 上次 submit 的 tick
 
     std::thread capture_thread([&] {
+        int next_slot = 0;
         while (!g_shutdown.load() && !cap_stop.load()) {
             cv::Mat raw;
             double ts = 0.0;
@@ -369,17 +408,51 @@ int main(int argc, char** argv) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 continue;
             }
-            {
-                std::lock_guard<std::mutex> lk(cap_mtx);
-                // raw 只是指向 camera 内部缓冲的 Mat 头, 取流线程下一次 read 会覆盖它,
-                // 而主线程拿到的帧要跨线程使用到检测结束, 所以这里必须深拷贝一次。
-                // (每帧 4.6MB memcpy 约 0.5ms, 但省掉它会串帧/花屏, 不能省)
-                cap_latest.frame = raw.clone();
-                cap_latest.timestamp = ts;
-                ++cap_seq;
-                ++cap_done;
+            if (pin_ok) {
+                // 挑一个当前不被检测器占用的槽; 两个都占用 = GPU 正在用上一帧, 丢弃本帧(不掉链)
+                int slot = -1;
+                for (int k = 0; k < 2; ++k) {
+                    int c = (next_slot + k) & 1;
+                    if (!slot_busy[c].load(std::memory_order_acquire)) { slot = c; break; }
+                }
+                if (slot < 0) { ++cap_done; continue; }
+                // 相机输出(BGR) -> pinned 直拷(1 次 memcpy, 之后整条链路直接读它)
+                if (raw.cols != pin_w || raw.rows != pin_h) {
+                    cv::Mat tmp;
+                    cv::resize(raw, tmp, cv::Size(pin_w, pin_h));
+                    const int step = pin_w * 3;
+                    for (int y = 0; y < pin_h; ++y)
+                        std::memcpy(pin_buf[slot] + (size_t)y * step, tmp.ptr(y), step);
+                } else {
+                    const int step = pin_w * 3;
+                    const size_t copy_bytes = (size_t)raw.cols * 3;
+                    for (int y = 0; y < pin_h; ++y)
+                        std::memcpy(pin_buf[slot] + (size_t)y * step, raw.ptr(y), copy_bytes);
+                }
+                next_slot = slot ^ 1;
+                {
+                    std::lock_guard<std::mutex> lk(cap_mtx);
+                    cap_latest.frame = cv::Mat(pin_h, pin_w, CV_8UC3, pin_buf[slot],
+                                               (size_t)pin_w * 3);
+                    cap_latest.timestamp = ts;
+                    cap_latest.slot = slot;
+                    ++cap_seq;
+                    ++cap_done;
+                }
+                cap_cv.notify_one();
+            } else {
+                {
+                    std::lock_guard<std::mutex> lk(cap_mtx);
+                    // raw 只是指向 camera 内部缓冲的 Mat 头, 取流线程下一次 read 会覆盖它,
+                    // 而主线程拿到的帧要跨线程使用到检测结束, 所以这里必须深拷贝一次。
+                    cap_latest.frame = raw.clone();
+                    cap_latest.timestamp = ts;
+                    cap_latest.slot = -1;
+                    ++cap_seq;
+                    ++cap_done;
+                }
+                cap_cv.notify_one();
             }
-            cap_cv.notify_one();
         }
     });
 
@@ -391,6 +464,7 @@ int main(int argc, char** argv) {
 
     cv::Mat frame, work_bgr;
     double timestamp = 0.0;
+    int cur_slot = -1;             // 当前 frame 位于哪个 pinned 槽(-1=非 pinned)
     uint64_t seen_seq = 0;
     int frames_done = 0;
     double fps_time = program_start;
@@ -402,6 +476,7 @@ int main(int argc, char** argv) {
         double detect = 0, refine = 0, pnp = 0, ekf = 0, aim = 0;
         double draw = 0, publish = 0, other = 0;
         int n = 0;
+        int nbox = 0;   // 本窗口 refine 的框数(检测框数)总和
     } prof;
     auto tick = [] { return std::chrono::steady_clock::now(); };
     auto ms_since = [](std::chrono::steady_clock::time_point t0) {
@@ -410,11 +485,19 @@ int main(int argc, char** argv) {
     double loop_ms_sum = 0.0;       // 每帧真实墙钟累加(0.5s 窗口, 看单帧总成本)
     uint64_t last_cap_done = 0;     // 上个统计窗口的取流帧数(算相机实际送帧 fps)
 
+    int det_slot = -1;             // 检测器正在使用的 pinned 槽(collect 完成/失败后释放)
+    auto release_det_slot = [&]() {
+        if (det_slot >= 0) {
+            slot_busy[det_slot].store(false, std::memory_order_release);
+            det_slot = -1;
+        }
+    };
     auto try_collect = [&]() -> bool {
         if (!det_inflight) return false;
         std::vector<BoxWithCorners> out;
         if (!detector.collect_ready(out)) return false;
         det_inflight = false;
+        release_det_slot();
         det_result = std::move(out);
         det_result_valid = true;
         det_q.push_back(static_cast<float>(ms_since(det_submit_t)));
@@ -426,11 +509,25 @@ int main(int argc, char** argv) {
         try_collect();
 
         // —— 能提早就尽早提交当前帧: GPU 在等取流线程的 33ms 里也在算, 下一轮开头直接收 ——
-        //    (取流线程只认 cap_latest 的 clone, 拿到的是独立像素, 之后不会被动)
-        auto try_submit = [&](const cv::Mat& img) {
+        //   pinned 槽直接 cudaMemcpy2DAsync 进检测器(零拷贝); 提交后该槽标 busy,
+        //   取流线程在 collect 收回前不会覆盖它。
+        auto try_submit = [&](const cv::Mat& img, int slot) {
             if (!det_inflight && detector.ready() && !img.empty()) {
                 det_submit_t = tick();
-                if (detector.submit(img)) det_inflight = true;
+                bool ok = false;
+                if (slot >= 0 && pin_ok) {
+                    slot_busy[slot].store(true, std::memory_order_release);
+                    ok = detector.submit_raw(pin_buf[slot], pin_w, pin_h,
+                                             (size_t)pin_w * 3);
+                } else {
+                    ok = detector.submit(img);
+                }
+                if (ok) {
+                    det_inflight = true;
+                    det_slot = slot;
+                } else if (slot >= 0) {
+                    slot_busy[slot].store(false, std::memory_order_release);
+                }
             }
         };
 
@@ -453,6 +550,7 @@ int main(int argc, char** argv) {
             seen_seq = cap_seq;
             frame = cap_latest.frame;
             timestamp = cap_latest.timestamp;
+            cur_slot = cap_latest.slot;
         }
         if (frame.empty()) continue;
         const auto t_frame_begin = tick();
@@ -508,9 +606,9 @@ int main(int argc, char** argv) {
             prof.detect += ms_since(t0);
         }
         // 提交当前帧给 GPU(异步, 不等结果): 推理与下面整段 CPU 链路重叠
-        try_submit(frame);
+        try_submit(frame, cur_slot);
 
-        // —— 角点细化 + PnP ——
+        // —— 角点细化(线程池按框并行) + PnP(181 朝向分段并行) ——
         std::vector<Detection> detections;
         std::vector<bool> det_ok;
         std::vector<RefineInfo> refine_infos;
@@ -519,36 +617,56 @@ int main(int argc, char** argv) {
         det_ok.reserve(dets.size());
         refine_infos.reserve(dets.size());
         refined_corners.reserve(dets.size());
+
+        // 1) 组装 refine 请求(批量, 按框并行)
+        std::vector<RefineRequest> rreqs;
+        rreqs.reserve(dets.size());
         for (auto& d : dets) {
+            RefineRequest rq;
+            rq.box = d.box;
+            rq.corners.assign(d.corners.begin(), d.corners.end());
+            rreqs.push_back(std::move(rq));
+        }
+        std::vector<RefineResult> rres;
+        if (cfg.refine_mode >= 1 && !rreqs.empty()) {
+            auto tr = tick();
+            if (cfg.refine_gpu) {
+                refine_batch_gpu(frame, rreqs, rres, &pool);
+            } else {
+                refine_batch(frame, rreqs, rres, &pool);
+            }
+            prof.refine += ms_since(tr);
+            prof.nbox += static_cast<int>(rreqs.size());
+        } else {
+            rres.resize(rreqs.size());
+            for (size_t i = 0; i < rreqs.size(); ++i) {
+                rres[i].corners = rreqs[i].corners;
+                rres[i].info.method = "off";
+            }
+        }
+        for (size_t i = 0; i < rres.size(); ++i) {
+            refine_infos.push_back(rres[i].info);
+            refined_corners.push_back(rres[i].corners);
+        }
+
+        // 2) PnP: 单框枚举 0.7ms(实测 NX 上并行反而 1.9ms -> 默认串行, 见 solve_pnp.cpp)
+        //    多框时在 refined_corners 之间串行即可; 若将来要并行, 打开 pnp_set_parallel_enabled
+        auto tp = tick();
+        for (size_t i = 0; i < refined_corners.size(); ++i) {
+            const auto& corners = refined_corners[i];
             Detection det;
             bool ok = false;
-            std::vector<cv::Point2f> corners(d.corners.begin(), d.corners.end());
-            RefineInfo rinfo;
-            std::vector<cv::Point2f> refined;
-            if (cfg.refine_mode >= 1) {
-                auto tr = tick();
-                refined = refine_corners(frame, d.box, corners, rinfo);
-                prof.refine += ms_since(tr);
-            } else {
-                refined = corners;
-                rinfo.method = "off";
-            }
-            refine_infos.push_back(rinfo);
-            refined_corners.push_back(refined);
             if (use_ref) {
-                auto tp = tick();
-                ok = build_detection(refined, &rot_to_ref, &trans_to_ref, det);
-                prof.pnp += ms_since(tp);
+                ok = build_detection(corners, &rot_to_ref, &trans_to_ref, det);
             } else if (!cfg.use_imu) {
-                auto tp = tick();
-                ok = build_detection(refined, nullptr, nullptr, det);
-                prof.pnp += ms_since(tp);
+                ok = build_detection(corners, nullptr, nullptr, det);
             } else {
                 ok = false;   // IMU 存在但 stale: 不喂参考系 EKF
             }
             det_ok.push_back(ok);
             if (ok && imu_ready) detections.push_back(det);
         }
+        prof.pnp += ms_since(tp);
 
         // —— EKF 更新 ——
         auto te = tick();
@@ -836,9 +954,10 @@ int main(int argc, char** argv) {
             }
             std::fprintf(stderr,
                 "\r[FPS] %.1f cam=%.1f | loop %.1fms det %.1f refine %.1f pnp %.1f ekf %.1f aim %.1f "
-                "draw %.1f pub %.1f | imu=%s good=%llu bad=%llu frames=%d",
+                "draw %.1f pub %.1f | boxes %.1f | imu=%s good=%llu bad=%llu frames=%d",
                 fps_value, cam_fps, loop_avg, det_avg, prof.refine / n, prof.pnp / n,
                 prof.ekf / n, prof.aim / n, prof.draw / n, prof.publish / n,
+                prof.n > 0 ? static_cast<double>(prof.nbox) / prof.n : 0.0,
                 imu_ok && imu.is_fresh(cfg.imu_fresh_max_age) ? "LIVE" : "STALE",
                 (unsigned long long)imu.good_frames(),
                 (unsigned long long)imu.bad_crc(), frames_done);
@@ -857,6 +976,11 @@ int main(int argc, char** argv) {
     g_shutdown.store(true);
     cap_cv.notify_all();
     if (capture_thread.joinable()) capture_thread.join();
+    // 收尾: 释放 pinned 缓冲与槽标记(先保证检测器不再读)
+    release_det_slot();
+    if (det_inflight) { std::vector<BoxWithCorners> tmp; detector.collect_ready(tmp); det_inflight = false; }
+    if (pin_buf[0]) { cudaFreeHost(pin_buf[0]); pin_buf[0] = nullptr; }
+    if (pin_buf[1]) { cudaFreeHost(pin_buf[1]); pin_buf[1] = nullptr; }
     stream.close();
     camera.close();
     std::fprintf(stderr, "\n[exit] 视觉程序结束%s\n", g_shutdown.load() ? " (signal)" : "");

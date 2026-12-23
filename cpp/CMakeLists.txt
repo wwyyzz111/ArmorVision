@@ -147,8 +147,10 @@ set(SOURCES
     src/serial.cpp
     src/detector.cpp
     src/preprocess.cu
+    src/refine_gpu.cu
     src/solve_pnp.cpp
     src/refine.cpp
+    src/thread_pool.cpp
     src/tracker.cpp
     src/aim.cpp
     src/camera.cpp
@@ -161,6 +163,7 @@ set(HEADERS
     include/detector.h
     include/solve_pnp.h
     include/refine.h
+    include/thread_pool.h
     include/tracker.h
     include/aim.h
     include/camera.h

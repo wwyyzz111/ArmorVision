@@ -77,6 +77,10 @@ public:
     //   约定：pending_（busy()）为 true 时不要再 submit（pinned 输出缓冲会被覆盖）——
     //         先 collect_ready 取走结果；collect_ready 返回 false 只表示"还没算完"，不要当失败。
     bool submit(const cv::Mat& bgr);
+    // 零拷贝提交(2026-12): 直接给 pinned host BGR 指针 + 行距,
+    //   H2D 直接 cudaMemcpy2DAsync 从该内存发出, 不再经过 cv::Mat 中转拷贝。
+    //   调用方须保证在 collect_ready() 返回 true 之前, 这块内存不被改写/释放。
+    bool submit_raw(const unsigned char* bgr, int width, int height, size_t step);
     bool collect_ready(std::vector<BoxWithCorners>& out);
     bool busy() const { return pending_; }
 

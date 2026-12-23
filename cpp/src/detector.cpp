@@ -370,31 +370,41 @@ std::vector<BoxWithCorners> Detector::detect(const cv::Mat& bgr) {
 //  collect_ready: 非阻塞查询 stream（cudaStreamQuery），算完了才后处理并返回 true。
 bool Detector::submit(const cv::Mat& bgr) {
     if (!ready() || bgr.empty() || pending_) return false;
+    return submit_raw(bgr.data, bgr.cols, bgr.rows, bgr.step);
+}
+
+// 零拷贝提交: 与 submit(cv::Mat) 相同的流程, 但不构造 Mat 中转,
+// 直接把调用方提供的 BGR 指针(H2D 源)交给 CUDA。CPU 预处理路径需要一个 Mat 头,
+// 但那只是包装指针、不拷像素。
+bool Detector::submit_raw(const unsigned char* bgr, int width, int height, size_t step) {
+    if (!ready() || !bgr || width <= 0 || height <= 0 || pending_) return false;
     float scale = 0.0f, pad_x = 0.0f, pad_y = 0.0f;
-    letterbox_params(bgr.cols, bgr.rows, scale, pad_x, pad_y);
+    letterbox_params(width, height, scale, pad_x, pad_y);
     pending_scale_ = scale;
     pending_pad_x_ = pad_x;
     pending_pad_y_ = pad_y;
 
     if (cfg_.preprocess_gpu) {
-        ensure_src_buffer(bgr.cols, bgr.rows);
+        ensure_src_buffer(width, height);
         if (src_device_) {
             // 1) H2D: 原图 BGR -> device（pitch 对齐, DMA 不占 CPU）
-            cudaMemcpy2DAsync(src_device_, src_pitch_, bgr.data, bgr.step,
-                              static_cast<size_t>(bgr.cols) * 3, bgr.rows,
+            cudaMemcpy2DAsync(src_device_, src_pitch_, bgr, step,
+                              static_cast<size_t>(width) * 3, height,
                               cudaMemcpyHostToDevice, stream_);
             // 2) kernel: 原图 device -> input_buf_(CHW float, 直接是模型输入)
-            gpu_preprocess(src_device_, bgr.cols, bgr.rows, src_pitch_,
+            gpu_preprocess(src_device_, width, height, src_pitch_,
                            static_cast<float*>(input_buf_), input_w_, input_h_,
                            scale, pad_x, pad_y, stream_);
         } else {
             // device 缓冲分配失败 -> 回退 CPU 预处理
-            preprocess(bgr, scale, pad_x, pad_y);
+            cv::Mat view(height, width, CV_8UC3, const_cast<unsigned char*>(bgr), step);
+            preprocess(view, scale, pad_x, pad_y);
             cudaMemcpyAsync(input_buf_, input_host_, input_size_,
                             cudaMemcpyHostToDevice, stream_);
         }
     } else {
-        preprocess(bgr, scale, pad_x, pad_y);
+        cv::Mat view(height, width, CV_8UC3, const_cast<unsigned char*>(bgr), step);
+        preprocess(view, scale, pad_x, pad_y);
         cudaMemcpyAsync(input_buf_, input_host_, input_size_,
                         cudaMemcpyHostToDevice, stream_);
     }
