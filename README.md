@@ -4,6 +4,8 @@
 
 仓库同时包含 **Python 版**（`main.py`）和 **C++ 版**（`cpp/`，Jetson 部署主力）。
 
+> **AI Agent 入口**：读 [`AGENTS.md`](AGENTS.md)（两分钟上手、硬约束、常用命令、坑）；人读本文件即可。
+>
 > **本仓库定位**：基于上游 [`wwyyzz111/ArmorVision`](https://github.com/wwyyzz111/ArmorVision) 的优化版本——
 > 1. **链路性能调优**（CPU 预处理 / TensorRT 推理 / 角点细化 / PnP / 取流 / 推流）：同硬件下每帧计算耗时显著下降、丢帧减少；**不靠砍曝光或放开相机帧率锁**（曝光保持 11 ms、相机 30 fps 限速防 USB3 reset）
 > 2. **步兵场景跟踪 / 预测 / 瞄准优化**：小陀螺、急停、平移、弹丸飞行时间与下坠补偿
@@ -46,8 +48,11 @@ ArmorVision/
 
 | 文档 | 说明 |
 |---|---|
+| [`AGENTS.md`](AGENTS.md) | **Agent 使用说明**：两分钟上手、硬约束、命令、坑 |
 | [`修改文档.md`](修改文档.md) | **先读这个**：相对上游的全部修改（两轮改动、验证数据、已知限制） |
 | [`cpp/docs/TRACKING_OPT.md`](cpp/docs/TRACKING_OPT.md) | 跟踪/预测/瞄准优化的原理、改动清单、调参指南 |
+| [`cpp/docs/XAVIER_NX_OPT.md`](cpp/docs/XAVIER_NX_OPT.md) | **Xavier NX 专项优化清单**（已做/回退/实测/还能榨） |
+| [`cpp/docs/ORIN_OPT_PLAN.md`](cpp/docs/ORIN_OPT_PLAN.md) | **Orin 迁移与优化研究**（规格对比、DLA/INT8/多 block refine、上机步骤） |
 | [`cpp/docs/CHANGELOG.md`](cpp/docs/CHANGELOG.md) | 相对上游的逐文件修改记录 |
 | [`cpp/README.md`](cpp/README.md) | C++ 构建、全部参数、跟踪/弹道配置表 |
 | [`cpp/tests/README.md`](cpp/tests/README.md) | 纯 CPU 验证程序（编译命令 + 实测参考） |
@@ -91,9 +96,12 @@ export LD_LIBRARY_PATH=/opt/MVS/lib/aarch64:/opt/MVS/lib:$LD_LIBRARY_PATH
 ### 1. 克隆
 
 ```bash
-git clone https://gitee.com/lyc0r1s/ArmorVision.git
+git clone https://gitee.com/lyc0r1s/ArmorVision.git      # 默认 main = Xavier NX 版
+# Orin 适配版：git clone -b orin https://gitee.com/lyc0r1s/ArmorVision.git
 cd ArmorVision
 ```
+
+> 分支：`main` = Xavier NX 8G（Volta）；`orin` = Orin NX/AGX（Ampere，**引脚兼容**，代码运行时自适应，NX 上行为不变）。Orin 上机步骤见 [`cpp/docs/ORIN_OPT_PLAN.md`](cpp/docs/ORIN_OPT_PLAN.md) §7。
 
 > 仓库已包含 `best.pt` 与 `best.onnx`（YOLO11n-pose），**不含** TensorRT 引擎 `*.engine`（绑定 GPU 架构，需在目标板上构建，见「模型与引擎」）。克隆后大小约 100 MB，其中 `deploy/samples` 的 40 张实拍样本占 ~21 MB。
 
@@ -104,7 +112,8 @@ cd ArmorVision
 cd ArmorVision/cpp
 mkdir -p build && cd build
 export PATH=/usr/local/cuda/bin:$PATH
-cmake .. && make -j$(nproc)
+CUDACXX=/usr/local/cuda/bin/nvcc cmake .. -DCMAKE_BUILD_TYPE=Release -DHAVE_MVS_SDK=ON
+make -j$(nproc)          # 默认 sm_72(Volta)+sm_87(Ampere) 双架构；只编 Orin 加 -DCMAKE_CUDA_ARCHITECTURES=87
 
 # 运行（在仓库根目录，模型/内参/外参按相对路径找）
 cd ../..
@@ -117,8 +126,9 @@ export LD_LIBRARY_PATH=/opt/MVS/lib/aarch64:/opt/MVS/lib:$LD_LIBRARY_PATH
 ```
 
 常用参数：`--port` `--baud` `--stream PORT` `--engine` `--onnx` `--no-imu` `--show` `--max-frames`
-`--fps` `--exposure` `--gain` `--no-refine` `--no-hud` `--stream-every`
-`--v0`（弹丸初速 m/s，0=关弹道） `--latency-ms` `--drag-k`
+`--fps` `--exposure` `--gain` `--no-refine` `--no-hud` `--stream-every` `--stream-max-width`
+`--v0`（弹丸初速 m/s，0=关弹道） `--latency-ms` `--drag-k` `--threads N` `--cpu-preprocess` `--refine-gpu`
+`--dlacore N` `--int8` `--fp16` `--refine-gpu-down D1 D2`（orin 分支）；完整表见 [`cpp/README.md`](cpp/README.md)
 （`--engine` 文件不存在时，会用 `--onnx` 现场构建；更多参数见 [`cpp/README.md`](cpp/README.md)）
 
 后台运行（或直接用 systemd，见下）：
@@ -282,7 +292,10 @@ sudo systemctl start armor_vision
 - [`JETSON_DEPLOY.md`](JETSON_DEPLOY.md) — 部署流程、排障、历史提交
 - [`视觉串口协议_发给主控.md`](视觉串口协议_发给主控.md) — 双向协议
 - [`视觉上行帧格式_19字节.md`](视觉上行帧格式_19字节.md) — 19 字节上行帧详解
-- [`cpp/README.md`](cpp/README.md) — C++ 构建/参数
+- [`AGENTS.md`](AGENTS.md) — Agent 使用说明（上手/约束/命令/坑）
+- [`cpp/README.md`](cpp/README.md) — C++ 构建/全部参数
+- [`cpp/docs/XAVIER_NX_OPT.md`](cpp/docs/XAVIER_NX_OPT.md) — Xavier NX 专项优化清单
+- [`cpp/docs/ORIN_OPT_PLAN.md`](cpp/docs/ORIN_OPT_PLAN.md) — Orin 迁移/优化研究 + orin 分支步骤
 - [`cpp/docs/TRACKING_OPT.md`](cpp/docs/TRACKING_OPT.md) — 步兵场景跟踪/预测/弹道优化说明（改动、验证数据、调参）
 - [`cpp/docs/CHANGELOG.md`](cpp/docs/CHANGELOG.md) — 相对上游的逐文件修改记录
 - [`cpp/tests/README.md`](cpp/tests/README.md) — 纯 CPU 验证程序

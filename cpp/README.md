@@ -55,13 +55,21 @@ ArmorVision_CPP/
 在 **Jetson 板** 上：
 
 ```bash
-cd ArmorVision_CPP
+cd ArmorVision/cpp
 mkdir -p build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release
+CUDACXX=/usr/local/cuda/bin/nvcc cmake .. -DCMAKE_BUILD_TYPE=Release -DHAVE_MVS_SDK=ON
 make -j$(nproc)
 ```
 
 编译产物在 `build/bin/armor_vision`。
+
+| 选项 | 说明 |
+|---|---|
+| `-DHAVE_MVS_SDK=ON` | 用海康 MVS SDK（默认 OFF；OFF 时 OpenCV 兜底，无相机也能编） |
+| `-DCMAKE_CUDA_ARCHITECTURES=72` | 只编 Xavier NX Volta（sm_72） |
+| `-DCMAKE_CUDA_ARCHITECTURES=87` | 只编 Orin Ampere（sm_87） |
+| 默认（不指定） | **同时编 72;87**，同一二进制 NX/Orin 都能跑 |
+| `CUDACXX=/usr/local/cuda/bin/nvcc` | 板上 `nvcc` 不在 PATH 时指定（否则 cmake 报找不到 CUDA 编译器） |
 
 ### TensorRT 路径指定
 
@@ -93,23 +101,53 @@ cd build/bin
 ./armor_vision --port /dev/ttyTHS0 --baud 921600 --show --stream 8080
 ```
 
-参数：
-- `--port` 串口设备（Jetson 板载 UART `/dev/ttyTHS0`，CH347 USB `/dev/ttyCH9344USB0`）
-- `--baud` 波特率（默认 921600）
-- `--no-imu` 关闭 IMU
-- `--engine` / `--onnx` 模型路径
-- `--show` 显示画面（需要 GUI）
-- `--stream 8080` 启动 HTTP MJPEG 推流（浏览器打开 `http://<jetson-ip>:8080/`）
-- `--max-frames N` 跑 N 帧后退出
-- `--fps N` 相机出帧上限（默认 30；**不要调高**——不限速会 USB3 溢出触发 endpoint halt / device reset）
-- `--exposure US` 曝光时间微秒（默认 11000；**不要调低**——降曝光伤识别；曝光必须 < 1e6/fps = 33ms）
-- `--gain DB` 增益（默认 14）
-- `--no-refine` 关闭角点细化（省 ~1ms/帧，精度略降，用于压测排障）
-- `--no-hud` 不画 HUD/框线（省 ~0.5ms/帧）
-- `--stream-every N` 每 N 帧推一次流（默认 3，0=每帧）
-- `--v0 MPS` 弹丸初速（默认 0 = 关闭弹道，只补帧龄/延迟；步兵实测 18~30，按弹丸标定）
-- `--latency-ms MS` 除帧龄外的固定处理延迟（默认 10；即「检测→下发」的稳定偏移）
-- `--drag-k K` 空气阻力系数 1/m（默认 0；>5 m 射程建议 ~0.02，未标定就保持 0）
+参数全部可被 `config/params.json` 覆盖（命令行优先级更高）。
+
+### 基础
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--port` | `/dev/ttyCH9344USB0` | 串口设备（板载 UART `/dev/ttyTHS0`，CH347 `/dev/ttyCH9344USB0`） |
+| `--baud` | 921600 | 波特率 |
+| `--no-imu` | 用 IMU | 关闭 IMU（无 C 板/无串口时） |
+| `--engine` / `--onnx` | `best.engine` / `best.onnx` | 引擎/ONNX 路径；`.engine` 不存在会用 `--onnx` 现场建 |
+| `--stream PORT` | 0 | 启动 HTTP MJPEG 推流（`http://<ip>:PORT/`、`/stream`） |
+| `--stream-every N` | 3 | 每 N 帧推一次（0=每帧） |
+| `--stream-max-width N` | 640 | 推流缩放最大宽度；**0=不缩放（1440 原图，录像用）** |
+| `--max-frames N` | 0 | 跑 N 帧后退出（0=无限） |
+| `--show` | 关 | 显示画面（需要 GUI；无 X 用推流代替） |
+
+### 相机（硬约束：别动默认值）
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--fps N` | 30 | 相机出帧上限；**默认 30 不要动**（不限速会 USB3 溢出 → reset）；测极限才临时 90 |
+| `--exposure US` | 11000 | 曝光微秒；**不要调低**（降曝光伤识别）；必须 < 1e6/fps |
+| `--gain DB` | 14 | 增益 |
+
+### 性能 / 平台
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--threads N` | 0（自动） | CPU 线程池大小；推流开时自动 `ncpu-1`（留 1 核给编码线程） |
+| `--no-refine` | 开 | 关角点细化（省 ~1ms/帧，精度略降，压测排障用） |
+| `--no-hud` | 关 | 不画 HUD/框线 |
+| `--cpu-preprocess` | GPU | 预处理回退 CPU（GPU kernel 的对照/排障） |
+| `--refine-gpu` | 关 | GPU 做 refine 的 4 路二值 + 闭运算（Orin 多 block 版；NX 上实测更慢，默认关） |
+| `--refine-gpu-down D1 D2` | 平台默认 | GPU refine 降采样阈值：NX 256/512，Orin 0/0（不降采样）；传 `0 0` 强制不降采样 |
+| `--dlacore N` | -1（关） | **Orin**：从 ONNX 建引擎时用 DLA core N（Orin NX 1 个）；NX 的 DLA 不支持 INT8 别用 |
+| `--int8` / `--fp16` | fp16 | **Orin**：从 ONNX 建引擎时 INT8 校准（噪声占位校准，需实拍验证精度）/ 强制 FP16 |
+| 平台检测 | 自动 | 读 `/proc/device-tree/model`：NX → `[plat] Xavier NX (Volta)`，refine 降采样 256/512；Orin → `[plat] Orin (Ampere)`，默认不降采样 |
+| CPU 调频 | 自动 | 启动时把 `scaling_max_freq` 写到 `cpuinfo_max_freq`（NX 1.42→1.9 GHz；需 root，失败静默） |
+
+### 跟踪 / 弹道
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--v0 MPS` | 0 | 弹丸初速；0=关弹道（只补帧龄/延迟）；步兵实测 18~30，按弹丸标定 |
+| `--latency-ms MS` | 10 | 固定处理延迟（检测→下发） |
+| `--drag-k K` | 0 | 空气阻力系数 1/m（>5 m 射程建议 ~0.02，未标定保持 0） |
+| `target_lost_s`（json） | 0.25 | 最近观测超此时间即停火（跟踪器 0.3 s 才 reset） |
 
 ## 跟踪 / 预测 / 弹道（2026-12 优化）
 
@@ -156,3 +194,34 @@ MVS SDK 是**可选（可加）依赖**：
 ## 尚未完成 / 需在目标机补全
 
 1. **角点细化（refine_corners）**：Python 里的数字二值化角点细化逻辑尚未移植，当前直接用 YOLO Pose 输出的角点。如需更高精度可后续补。
+
+
+---
+
+## orin 分支（Ampere 适配，2026-12-23）
+
+`main` = Xavier NX；`orin` 分支 = Orin NX/AGX（**260-pin 引脚兼容**）。改动是**运行时自适应**（读 `/proc/device-tree/model`），同一二进制在 NX 上行为与 `main` 一致。
+
+| 改动 | 说明 |
+|---|---|
+| CMake 默认 `sm_72;sm_87` | 同时编 Volta + Ampere，NX/Orin 都能跑 |
+| 平台检测 | `[plat] Orin (Ampere)` → refine 降采样阈值 0/0（不降采样，精度更高）；NX 保持 256/512 |
+| `--dlacore N` | 从 ONNX 建 DLA 引擎（`kGPU_FALLBACK`，`DeviceType::kDLA`） |
+| `--int8` | 从 ONNX 建 INT8 引擎（伴随 FP16 + 熵校准器） |
+| `--refine-gpu` + 多 block kernel | `refine_gpu.cu` 多 block 分段（gray→blur→bin→sobel→mag→NMS→4×dilate/erode），内置 ds=2/4 降采样；大 ROI 吃满 GPU |
+| `refine_set_downsample(d1,d2)` | 原子可调阈值（CPU/GPU 两条 refine 路径共用） |
+
+**上机**（详细命令见 [`docs/ORIN_OPT_PLAN.md`](docs/ORIN_OPT_PLAN.md) §7）：
+
+```bash
+git clone -b orin https://gitee.com/lyc0r1s/ArmorVision.git
+cd ArmorVision/cpp && mkdir -p build && cd build
+CUDACXX=/usr/local/cuda/bin/nvcc cmake .. -DCMAKE_BUILD_TYPE=Release -DHAVE_MVS_SDK=ON && make -j$(nproc)
+# 基线 → DLA → INT8 → 1440 推流 → GPU refine
+./bin/armor_vision --no-imu --fps 90 --exposure 11000 --engine best.engine --onnx best.onnx --threads 7
+./bin/armor_vision --no-imu --dlacore 0 --engine best_dla.engine --onnx best.onnx
+./bin/armor_vision --no-imu --int8 --engine best_int8.engine --onnx best.onnx
+```
+
+> NX 的 `best_cpp_768.engine` 是 Volta 引擎，在 Orin 上加载失败 —— 必须 `--onnx best.onnx` 让 Orin 重建。
+> 文档：[`docs/XAVIER_NX_OPT.md`](docs/XAVIER_NX_OPT.md)（NX 优化全部清单）、[`docs/ORIN_OPT_PLAN.md`](docs/ORIN_OPT_PLAN.md)（Orin 研究 + 上机步骤 + 验证记录）、[`docs/CHANGELOG.md`](docs/CHANGELOG.md)、[`../AGENTS.md`](../AGENTS.md)（Agent 速查）。
