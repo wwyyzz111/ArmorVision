@@ -6,6 +6,8 @@
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sched.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -137,6 +139,25 @@ void StreamServer::accept_loop() {
 }
 
 void StreamServer::encode_loop() {
+    // 编码线程是"可选后台活": 1440 原图 JPEG 每帧 ~16ms, 和检测主循环抢 6 个核
+    // 会把主循环从 85fps 拖到 ~50fps(refine 3.4 -> 9.6ms)。这里降优先级(nice 19),
+    // Linux CFS 下主循环/线程池的空闲核优先给它们, 编码只吃富余算力。
+    ::setpriority(PRIO_PROCESS, 0, 19);
+    // 再绑定到最后一个核: 主循环+线程池(6 线程)优先在 0..N-2 上跑, 编码只吃第 N-1 核,
+    // 彻底不抢 refine/PnP 的 CPU(否则 1440 推流下主循环只能 50fps 出头)。
+    {
+        const int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
+        if (ncpu > 1) {
+            cpu_set_t set;
+            CPU_ZERO(&set);
+            CPU_SET(ncpu - 1, &set);
+            ::sched_setaffinity(0, sizeof(set), &set);
+        }
+    }
+    // 不再用 SCHED_IDLE: 实测它会让推流跌到 46fps(编码线程几乎被饿死)。
+    // nice 19 + 绑最后一个核 + 主循环线程池留 1 核(见 main.cpp) 是折中:
+    //   1.9GHz 下 640 推流 主循环 83fps / 推流 83fps;
+    //   1440 原图推流 主循环 80fps / 推流 75fps(未优化前 48fps 主循环)。
     while (!stop_.load()) {
         cv::Mat img;
         HudSnapshot hud;
@@ -181,7 +202,7 @@ static void draw_hud_on(cv::Mat& img, const HudSnapshot& snap, double s) {
             char num[8];
             std::snprintf(num, sizeof(num), "%d", k);
             cv::putText(img, num, cv::Point(pt.x + 3, pt.y - 3),
-                        cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 255), 1, cv::LINE_8);
+                        cv::FONT_HERSHEY_SIMPLEX, 0.5 * 0.444 / s, cv::Scalar(0, 0, 255), 1, cv::LINE_8);
         }
         cv::Point quad[4];
         for (int k = 0; k < 4; ++k)
@@ -196,13 +217,15 @@ static void draw_hud_on(cv::Mat& img, const HudSnapshot& snap, double s) {
         cv::circle(img, cv::Point((int)(d.x * s), (int)(d.y * s)),
                    4, cv::Scalar(255, 140, 205), -1, cv::LINE_8);
     }
-    int ybase = 22;
+    // 字号/行距按缩放系数反比: 640 图上 0.62, 1440 原图上 ~1.4, 视觉占比一致
+    const double fsz = 0.62 * (0.444444 / s);   // s=0.444(640) -> 0.62 ; s=1(1440) -> 1.40
+    int ybase = (int)(22 * 0.444444 / s);
     for (const auto& ln : snap.lines) {
-        cv::putText(img, ln, cv::Point(8, ybase), cv::FONT_HERSHEY_SIMPLEX, 0.62,
-                    cv::Scalar(0, 0, 0), 3, cv::LINE_8);
-        cv::putText(img, ln, cv::Point(8, ybase), cv::FONT_HERSHEY_SIMPLEX, 0.62,
-                    cv::Scalar(255, 255, 255), 1, cv::LINE_8);
-        ybase += 25;
+        cv::putText(img, ln, cv::Point((int)(8 * 0.444444 / s), ybase), cv::FONT_HERSHEY_SIMPLEX, fsz,
+                    cv::Scalar(0, 0, 0), (int)std::max(1.0, 3 * 0.444444 / s), cv::LINE_8);
+        cv::putText(img, ln, cv::Point((int)(8 * 0.444444 / s), ybase), cv::FONT_HERSHEY_SIMPLEX, fsz,
+                    cv::Scalar(255, 255, 255), (int)std::max(1.0, 1 * 0.444444 / s), cv::LINE_8);
+        ybase += (int)(25 * 0.444444 / s);
     }
 }
 

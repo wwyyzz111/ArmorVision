@@ -62,6 +62,8 @@ public:
     void close();
 
     bool running() const { return running_.load(); }
+    // 是否有客户端在看流(0 时 publish 直接返回, 主线程连工作副本都不用拷)
+    bool has_clients() const { return client_count_.load() > 0; }
 
 private:
     void accept_loop();

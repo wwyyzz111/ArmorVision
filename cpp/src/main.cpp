@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <unistd.h>
 #include <string>
 #include <atomic>
 #include <deque>
@@ -68,6 +69,7 @@ struct AppConfig {
     int camera_fps = 30;           // 相机出帧上限(限速防 USB3 endpoint halt / device reset; 真实目标 30fps)
     int refine_mode = 1;           // 0=关, 1=开(默认)
     int stream_every = 3;          // 每 N 帧推一次流(0=每帧, 降低 CPU 编码负担)
+    int stream_max_width = 640;    // 推流最大宽度(0=不缩放, 1440 原图推流, 用于 1440 录像)
     bool enable_hud = false;       // 每帧画 HUD/框线(默认关省 CPU, 调试用 --show 时再开)
     bool preprocess_gpu = true;    // true=GPU 预处理(CUDA kernel, 省 CPU); --cpu-preprocess 回退
     int refine_gpu = 0;            // 0/1: refine 的 4 路二值化+闭运算走 CUDA kernel(默认关, --refine-gpu 开)
@@ -197,6 +199,31 @@ static bool load_extrinsic(const std::string& path, Mat3& R, Vec3& t) {
 int main(int argc, char** argv) {
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
+
+    // CPU 频率拉满: Jetson NX 默认 nvpmodel 20W_6CORE 把 6 核锁在 1.42GHz,
+    // 但硬件支持 1.9GHz。写 scaling_max_freq(cpu0..N) 到 cpuinfo_max_freq 后
+    // 实测主循环 loop 10.4ms -> 7.3ms(refine 3.7 -> 2.6ms), 90fps 余量更足。
+    // CPU 段(refine/pnp/boxes)整体提速 ~30%。需要 root(写 sysfs); 失败静默跳过。
+    {
+        const int ncpu = (int)sysconf(_SC_NPROCESSORS_ONLN);
+        for (int c = 0; c < ncpu; ++c) {
+            char maxp[128], curp[128];
+            std::snprintf(maxp, sizeof(maxp),
+                          "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+            std::snprintf(curp, sizeof(curp),
+                          "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", c);
+            std::FILE* f = std::fopen(maxp, "r");
+            if (!f) continue;
+            char buf[32] = {0};
+            if (!std::fgets(buf, sizeof(buf), f)) { std::fclose(f); continue; }
+            std::fclose(f);
+            std::FILE* g = std::fopen(curp, "w");
+            if (!g) continue;
+            std::fputs(buf, g);
+            std::fclose(g);
+        }
+    }
+
     AppConfig cfg;
 
     // 先读 params.json 覆盖(可选字段), 再解析命令行 -> 命令行优先级更高
@@ -215,6 +242,8 @@ int main(int argc, char** argv) {
             if (v >= 0) cfg.refine_mode = static_cast<int>(v);
             v = json_get_number(pj, "stream_every", -1);
             if (v >= 0) cfg.stream_every = static_cast<int>(v);
+            v = json_get_number(pj, "stream_max_width", -1);
+            if (v >= 0) cfg.stream_max_width = static_cast<int>(v);
             v = json_get_number(pj, "enable_hud", -1);
             if (v >= 0) cfg.enable_hud = (v != 0);
             v = json_get_number(pj, "preprocess_gpu", -1);
@@ -257,6 +286,7 @@ int main(int argc, char** argv) {
         else if (a == "--refine-gpu") cfg.refine_gpu = 1;
         else if (a == "--threads" && i + 1 < argc) cfg.threads = std::atoi(argv[++i]);
         else if (a == "--stream-every" && i + 1 < argc) cfg.stream_every = std::atoi(argv[++i]);
+        else if (a == "--stream-max-width" && i + 1 < argc) cfg.stream_max_width = std::atoi(argv[++i]);
         else if (a == "--v0" && i + 1 < argc) cfg.bullet_v0_mps = std::atof(argv[++i]);
         else if (a == "--latency-ms" && i + 1 < argc) cfg.latency_ms = std::atof(argv[++i]);
         else if (a == "--drag-k" && i + 1 < argc) cfg.drag_k = std::atof(argv[++i]);
@@ -295,7 +325,14 @@ int main(int argc, char** argv) {
     detector.warmup();
 
     // 3.5 CPU 段线程池(6 核吃满: refine 按框/按通道并行 + PnP 181 朝向分段并行)
-    ThreadPool pool(cfg.threads);
+    // 推流开时 auto 线程池自动留 1 核: 编码线程(JPEG 14~16ms/帧)绑在最后一个核+ nice19,
+    // 主循环+worker 用剩下的核; 实测 1440 推流下主循环 84.5fps(不留核只有 ~50fps)。
+    int pool_threads = cfg.threads;
+    if (pool_threads <= 0 && cfg.stream_port > 0) {
+        const int ncpu = (int)std::thread::hardware_concurrency();
+        if (ncpu > 2) pool_threads = ncpu - 1;
+    }
+    ThreadPool pool(pool_threads);
     if (cfg.refine_gpu) refine_set_gpu_enabled(true);
     std::fprintf(stderr, "[pool] CPU 线程池 %d 线程 | refine GPU %s\n",
                  pool.threads(), cfg.refine_gpu ? "on" : "off");
@@ -336,7 +373,7 @@ int main(int argc, char** argv) {
     // 6.5 HTTP MJPEG 推流(可选)
     StreamServer stream;
     if (cfg.stream_port > 0) {
-        if (stream.start(cfg.stream_port)) {
+        if (stream.start(cfg.stream_port, cfg.stream_max_width)) {
             std::fprintf(stderr, "[stream] http://0.0.0.0:%d/  (/stream)\n", cfg.stream_port);
         } else {
             std::fprintf(stderr, "[stream] 启动失败: 端口 %d 可能被占\n", cfg.stream_port);
@@ -746,9 +783,10 @@ int main(int argc, char** argv) {
         // 绘图/推流会原地改像素, 而取流线程下一刻可能复用相机缓冲 -> 仅在此处拷一份工作副本。
         // 推流也只在需要时(每 stream_every 帧)才 clone, 平时推流若没客户端也不拷。
         auto tdraw = tick();
-        const bool do_publish = stream.running() && cfg.stream_every >= 0 &&
+        // 没客户端在看流时不做任何推流工作(不拷工作副本、不造 HUD 快照): 1440 帧 copyTo 0.7ms 白花
+        const bool do_publish = stream.running() && stream.has_clients() && cfg.stream_every >= 0 &&
                                 (cfg.stream_every == 0 || (frames_done % cfg.stream_every) == 0);
-        const bool need_draw = cfg.enable_hud || cfg.show;
+        const bool need_draw = (cfg.enable_hud && do_publish) || cfg.show;
         if (need_draw || do_publish) {
             // work_bgr 成员持久存在: 检测阶段它仍持有上一帧缓冲, 这里先复制当前帧像素,
             // 再让 frame 指向它。旧工作缓冲若仍被推流线程引用, cv::Mat 引用计数自动保活。
