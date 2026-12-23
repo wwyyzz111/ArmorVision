@@ -28,7 +28,7 @@ __device__ __forceinline__ float lerpf(float a, float b, float t) {
 // 输出 CHW float 平面 [3, in_h, in_w]（RGB 通道序，值 0~1）
 // 每个线程负责一个输出像素 (x, y)，一次性写 R/G/B 三个 plane 的对应位置。
 __global__ void letterbox_bgr2rgb_chw_kernel(
-    const uchar* __restrict__ src, int src_w, int src_h, size_t src_pitch,
+    const unsigned char* __restrict__ src, int src_w, int src_h, size_t src_pitch,
     float* __restrict__ dst, int in_w, int in_h,
     float scale, float pad_x, float pad_y)
 {
@@ -59,10 +59,10 @@ __global__ void letterbox_bgr2rgb_chw_kernel(
         if (x1 >= src_w) x1 = src_w - 1;
         if (y1 >= src_h) y1 = src_h - 1;
 
-        const uchar* p00 = src + y0 * src_pitch + x0 * 3;
-        const uchar* p01 = src + y0 * src_pitch + x1 * 3;
-        const uchar* p10 = src + y1 * src_pitch + x0 * 3;
-        const uchar* p11 = src + y1 * src_pitch + x1 * 3;
+        const unsigned char* p00 = src + y0 * src_pitch + x0 * 3;
+        const unsigned char* p01 = src + y0 * src_pitch + x1 * 3;
+        const unsigned char* p10 = src + y1 * src_pitch + x0 * 3;
+        const unsigned char* p11 = src + y1 * src_pitch + x1 * 3;
 
         // BGR 双线性插值
         const float b0 = lerpf(static_cast<float>(p00[0]), static_cast<float>(p01[0]), fx);
@@ -87,7 +87,7 @@ __global__ void letterbox_bgr2rgb_chw_kernel(
 
 // host 包装：src_bgr 是已 H2D 到 device 的原图 BGR（pitch 对齐），
 // dst_chw 是模型 device 输入（CHW float），本函数只 launch kernel，不等待。
-void gpu_preprocess(const uchar* src_bgr, int src_w, int src_h, size_t src_pitch,
+void gpu_preprocess(const unsigned char* src_bgr, int src_w, int src_h, size_t src_pitch,
                     float* dst_chw, int in_w, int in_h,
                     float scale, float pad_x, float pad_y, cudaStream_t stream)
 {

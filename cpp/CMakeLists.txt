@@ -17,8 +17,10 @@ project(ArmorVisionCPP LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CUDA_STANDARD 17)
-set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+# CUDA 标准: C++17。CMake 3.16(Jetson 自带) 不支持 CUDA17 dialect，
+# 改为显式传 -std=c++17 给 nvcc(CUDA 11 支持 C++17)。
+# 架构: Xavier NX = Volta(sm_72)。
+set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -std=c++17 -gencode arch=compute_72,code=sm_72")
 
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
@@ -31,9 +33,13 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
     # 注意: 这里不能用 -ffast-math —— 它会让 std::isfinite 被优化掉(假定无 NaN),
     # 而 PnP/refine/EKF 都靠 isfinite 拦异常解; -fno-math-errno 只去掉多余的 errno 分支,
     # 不影响 NaN/Inf 语义, 也不影响对拍一致性。
-    add_compile_options(-O3 -funroll-loops -fno-math-errno)
+    add_compile_options(
+        $<$<COMPILE_LANGUAGE:CXX>:-O3>
+        $<$<COMPILE_LANGUAGE:CXX>:-funroll-loops>
+        $<$<COMPILE_LANGUAGE:CXX>:-fno-math-errno>
+    )
     if(NOT CMAKE_CROSSCOMPILING)
-        add_compile_options(-march=native)
+        add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-march=native>)
     endif()
 endif()
 

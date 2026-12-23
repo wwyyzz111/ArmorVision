@@ -15,7 +15,6 @@
 #include "solve_pnp.h"
 
 #include <opencv2/imgproc.hpp>
-#include <opencv2/geometry.hpp>
 #include <algorithm>
 #include <cmath>
 #include <vector>
