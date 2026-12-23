@@ -19,8 +19,20 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # CUDA 标准: C++17。CMake 3.16(Jetson 自带) 不支持 CUDA17 dialect，
 # 改为显式传 -std=c++17 给 nvcc(CUDA 11 支持 C++17)。
-# 架构: Xavier NX = Volta(sm_72)。
-set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -std=c++17 -gencode arch=compute_72,code=sm_72")
+# 架构: Xavier NX = Volta(sm_72); Orin NX/AGX Orin = Ampere(sm_87)。
+# 默认同时编两个架构(sm_72 + sm_87), 同一份二进制 NX/Orin 都能跑(cubin 内嵌两份,
+# 体积略大 ~1-2MB, 可忽略)。只想要一个架构时:
+#   cmake .. -DCMAKE_CUDA_ARCHITECTURES=72   (仅 NX)
+#   cmake .. -DCMAKE_CUDA_ARCHITECTURES=87   (仅 Orin)
+if(NOT CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES "72;87" CACHE STRING "CUDA 架构: 72=Xavier NX Volta, 87=Orin Ampere")
+endif()
+set(_cuda_gencode "")
+foreach(_arch ${CMAKE_CUDA_ARCHITECTURES})
+    string(APPEND _cuda_gencode " -gencode arch=compute_${_arch},code=sm_${_arch}")
+endforeach()
+set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -std=c++17${_cuda_gencode}")
+message(STATUS "CUDA 架构: ${CMAKE_CUDA_ARCHITECTURES}")
 
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)

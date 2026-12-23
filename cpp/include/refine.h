@@ -51,6 +51,13 @@ void refine_batch(const cv::Mat& frame,
                   std::vector<RefineResult>& results,
                   ThreadPool* pool);
 
+// ———— ROI 降采样阈值(可调, 按平台设置) ————
+// refine_impl 里: ROI 长边 > down1 -> 先降采样 0.5; > down2 -> 再降采样到 0.25。
+// Xavier NX(单核弱)默认 256/512; Orin(A78AE 单核快)可设为 0/0 = 不降采样(精度更高)。
+// 与 GPU refine 无关, 只影响 CPU refine 路径。
+void refine_set_downsample(int down1, int down2);
+void refine_get_downsample(int& down1, int& down2);
+
 // ———— GPU refine(可选, 默认关闭) ————
 // 把 4 路二值化 + 3x3 闭运算搬到 CUDA kernel(见 src/refine_gpu.cu)。
 // 轮廓/最小外接矩形仍用 CPU 的 process_binary 评分逻辑。

@@ -25,12 +25,30 @@ bool gpu_refine_roi(const unsigned char* src_bgr_device, int src_w, int src_h,
                     int x0, int y0, int rw, int rh,
                     int otsu_thresh, int block, int radius,
                     unsigned char* out4_host);
+// Orin 版: 多 block 分段 kernel + 内置降采样(ds=1 不降采样; ds=2/4 对应 scale 0.5/0.25)
+// 输出尺寸为 ceil(rw/ds) x ceil(rh/ds) 的 4 路二值图(调用方按同样尺寸评分)。
+bool gpu_refine_roi_multi_ds(const unsigned char* src_bgr_device, int src_w, int src_h,
+                             int x0, int y0, int rw, int rh, int ds,
+                             int otsu_thresh, int block, int radius,
+                             unsigned char* out4_host);
 }
 
 namespace armor {
 static std::atomic<bool> g_refine_gpu{false};
 bool refine_set_gpu_enabled(bool enable) { g_refine_gpu.store(enable); return enable; }
 bool refine_gpu_enabled() { return g_refine_gpu.load(); }
+
+// ROI 降采样阈值(原子, 只在启动时设置一次)
+static std::atomic<int> g_down1{256};
+static std::atomic<int> g_down2{512};
+void refine_set_downsample(int down1, int down2) {
+    g_down1.store(down1);
+    g_down2.store(down2);
+}
+void refine_get_downsample(int& down1, int& down2) {
+    down1 = g_down1.load();
+    down2 = g_down2.load();
+}
 namespace {
 
 struct Candidate {
@@ -289,9 +307,11 @@ static void refine_impl(const cv::Mat& frame,
     const int roi_w = x1 - x0, roi_h = y1 - y0;
     const int roi_long = std::max(roi_w, roi_h);
     double scale = 1.0;
-    if (roi_long > 256) {
+    const int down1 = g_down1.load();
+    const int down2 = g_down2.load();
+    if (down1 > 0 && roi_long > down1) {
         scale = 0.5;
-        if (roi_long > 512) scale = 0.25;
+        if (down2 > 0 && roi_long > down2) scale = 0.25;
     }
 
     RefineWork& w = t_work;
@@ -408,7 +428,42 @@ void refine_batch(const cv::Mat& frame,
 // ============================================================================
 namespace {
 
-// GPU 版单框: 返回 true 表示 GPU 路径完成(结果写进 out); false 表示失败/不适配
+// —— GPU 路径公共: 从 out4(4 路二值图, 尺寸 sw x sh) 评分并映射回原图 ——
+// 语义与 refine_impl 的 select 段一致(process_binary + pick_best + /scale + order)。
+static bool score_out4(const unsigned char* out4,
+                       int sw, int sh, int x0, int y0, double scale,
+                       const std::vector<cv::Point2f>& corners,
+                       RefineInfo& info, std::vector<cv::Point2f>& out) {
+    std::array<cv::Point2f, 4> reference;
+    for (int i = 0; i < 4; ++i)
+        reference[i] = cv::Point2f((corners[i].x - x0) * scale,
+                                   (corners[i].y - y0) * scale);
+    static const char* kNames[4] = {"adaptive", "otsu_inv", "otsu", "canny"};
+    Candidate cands[4];
+    const size_t plane = (size_t)sw * sh;
+    for (int lane = 0; lane < 4; ++lane) {
+        cv::Mat bm(sh, sw, CV_8UC1, const_cast<unsigned char*>(out4) + lane * plane);
+        cands[lane] = process_binary(bm, reference, lane, MIN_CONTOUR_AREA_PX * scale * scale);
+    }
+    int best_slot = -1;
+    Candidate best = pick_best(cands, best_slot);
+    if (best_slot < 0) { info.method = "none"; out = corners; return true; }
+    info.method = kNames[best_slot];
+    info.cost = best.cost;
+    info.area_ratio = best.area_ratio;
+    info.shift_ratio = best.shift_ratio;
+    info.accept = best.cost <= MAX_COST;
+    if (!info.accept) { out = corners; return true; }
+    out.resize(4);
+    for (int i = 0; i < 4; ++i)
+        out[i] = cv::Point2f(best.quad[i].x / scale + x0, best.quad[i].y / scale + y0);
+    order_corners(out);
+    return true;
+}
+
+// GPU 版单框:
+//   整帧 H2D(thread_local 常驻) + 多 block kernel + 内置降采样(按 g_down1/2)。
+//   Otsu 阈值在最终尺度上算(与 CPU 路径降采样后算 Otsu 一致)。
 static bool refine_one_gpu(const cv::Mat& frame,
                            const std::array<double, 4>& box,
                            const std::vector<cv::Point2f>& corners,
@@ -434,68 +489,63 @@ static bool refine_one_gpu(const cv::Mat& frame,
     }
     const int rw = x1 - x0, rh = y1 - y0;
 
-    // 1) 先算 Otsu/自适应参数(需要 ROI 灰度): CPU 上只需灰度 ROI 小图, 快
-    //    这里复用 CPU 版读灰度, 但只用来算 otsu 阈值与 block
+    const int down1 = g_down1.load(), down2 = g_down2.load();
+    const int roi_long = std::max(rw, rh);
+    double scale = 1.0;
+    int ds = 1;
+    if (down1 > 0 && roi_long > down1) {
+        scale = 0.5; ds = 2;
+        if (down2 > 0 && roi_long > down2) { scale = 0.25; ds = 4; }
+    }
+    const int sw = (rw + ds - 1) / ds;
+    const int sh = (rh + ds - 1) / ds;
+
+    // 1) CPU 预计算: 灰度 ROI(最终尺度) 上的 Otsu + block
+    cv::Mat roi_bgr = frame(cv::Rect(x0, y0, rw, rh));
     cv::Mat gray_roi;
-    bgr2gray_roi(frame(cv::Rect(x0, y0, rw, rh)), gray_roi);
-    const int side = std::min(rh, rw) / 4;
+    if (ds > 1) {
+        cv::Mat small;
+        cv::resize(roi_bgr, small, cv::Size(sw, sh), 0, 0, cv::INTER_AREA);
+        bgr2gray_roi(small, gray_roi);
+    } else {
+        bgr2gray_roi(roi_bgr, gray_roi);
+    }
+    const int side = std::min(sh, sw) / 4;
     const int block = std::min(51, std::max(11, side)) | 1;
     const ThresholdStats st = compute_threshold_stats(gray_roi);
     const int radius = block / 2;
 
     // 2) 整帧 BGR 常驻 device(thread_local 缓冲, 按帧尺寸惰性分配)
-    {
-        thread_local unsigned char* d_src = nullptr;
-        thread_local size_t d_bytes = 0;
-        thread_local int d_w = 0, d_h = 0;
-        const size_t need = (size_t)width * height * 3;
-        if (!d_src || d_bytes < need || d_w != width || d_h != height) {
-            if (d_src) { cudaFree(d_src); d_src = nullptr; }
-            if (cudaMalloc(&d_src, need) != cudaSuccess) return false;
-            d_bytes = need; d_w = width; d_h = height;
-        }
-        // H2D 整帧(每帧一次; 与检测器各自的 device 缓冲独立)
-        if (cudaMemcpy(d_src, frame.data, need, cudaMemcpyHostToDevice) != cudaSuccess)
-            return false;
-
-        // 3) GPU: 4 路二值化 + 闭运算(结果 4*rw*rh 字节)
-        std::vector<unsigned char> out4((size_t)rw * rh * 4);
-        if (!gpu_refine_roi(d_src, width, height, x0, y0, rw, rh,
-                            st.otsu, block, radius, out4.data()))
-            return false;
-
-        // 4) CPU: 用与串行版相同的 process_binary 评分(每路一张 ROI 图)
-        //    把 GPU 结果包装成 cv::Mat(lane 连续), 用 process_binary 选最优
-        std::array<cv::Point2f, 4> reference;
-        for (int i = 0; i < 4; ++i)
-            reference[i] = cv::Point2f(corners[i].x - x0, corners[i].y - y0);
-
-        static const char* kNames[4] = {"adaptive", "otsu_inv", "otsu", "canny"};
-        Candidate cands[4];
-        const size_t plane = (size_t)rw * rh;
-        for (int lane = 0; lane < 4; ++lane) {
-            cv::Mat bm(rh, rw, CV_8UC1, out4.data() + lane * plane);
-            cands[lane] = process_binary(bm, reference, lane);
-        }
-        int best_slot = -1;
-        Candidate best = pick_best(cands, best_slot);
-        if (best_slot < 0) { info.method = "none"; out = corners; return true; }
-        info.method = kNames[best_slot];
-        info.cost = best.cost;
-        info.area_ratio = best.area_ratio;
-        info.shift_ratio = best.shift_ratio;
-        info.accept = best.cost <= MAX_COST;
-        if (!info.accept) { out = corners; return true; }
-        out.resize(4);
-        for (int i = 0; i < 4; ++i)
-            out[i] = cv::Point2f(best.quad[i].x + x0, best.quad[i].y + y0);
-        order_corners(out);
-        return true;
+    thread_local unsigned char* d_src = nullptr;
+    thread_local size_t d_bytes = 0;
+    thread_local int d_w = 0, d_h = 0;
+    const size_t need = (size_t)width * height * 3;
+    if (!d_src || d_bytes < need || d_w != width || d_h != height) {
+        if (d_src) { cudaFree(d_src); d_src = nullptr; }
+        if (cudaMalloc(&d_src, need) != cudaSuccess) return false;
+        d_bytes = need; d_w = width; d_h = height;
     }
+    if (cudaMemcpy(d_src, frame.data, need, cudaMemcpyHostToDevice) != cudaSuccess)
+        return false;
+
+    // 3) GPU: 4 路二值化 + 闭运算(结果 4*sw*sh 字节)
+    std::vector<unsigned char> out4((size_t)sw * sh * 4);
+    if (!gpu_refine_roi_multi_ds(d_src, width, height, x0, y0, rw, rh, ds,
+                                 st.otsu, block, radius, out4.data()))
+        return false;
+    return score_out4(out4.data(), sw, sh, x0, y0, scale, corners, info, out);
 }
 
 } // namespace
 
+// ============================================================================
+//  2026-12 Orin 版批量 GPU refine:
+//    - 整帧 BGR 只 H2D 一次;
+//    - 每个 ROI 先算 Otsu/block(CPU 小图), 再统一在 GPU 上做 4 路二值 + 闭运算;
+//    - 结果 D2H 后在 CPU 上按 CPU 版相同 process_binary 评分。
+//  每个 ROI 单独调用 kernel(多 block 分段, 吃满 GPU); 多个框时按框顺序串行,
+//  但由于 kernel 很快, 实测(Orin 预期)比 CPU 路径快。失败回退 CPU 并行版。
+// ============================================================================
 void refine_batch_gpu(const cv::Mat& frame,
                       const std::vector<RefineRequest>& requests,
                       std::vector<RefineResult>& results,
@@ -504,6 +554,8 @@ void refine_batch_gpu(const cv::Mat& frame,
     results.resize(n);
     if (n == 0) return;
 
+    for (int i = 0; i < n; ++i) results[i].corners = requests[i].corners;
+
     if (!refine_gpu_enabled()) {
         refine_batch(frame, requests, results, pool);
         return;
@@ -511,7 +563,6 @@ void refine_batch_gpu(const cv::Mat& frame,
 
     bool all_ok = true;
     for (int i = 0; i < n; ++i) {
-        results[i].corners = requests[i].corners;
         if (!refine_one_gpu(frame, requests[i].box, requests[i].corners,
                             results[i].info, results[i].corners)) {
             all_ok = false;

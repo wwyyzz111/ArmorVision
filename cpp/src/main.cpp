@@ -74,6 +74,10 @@ struct AppConfig {
     bool preprocess_gpu = true;    // true=GPU 预处理(CUDA kernel, 省 CPU); --cpu-preprocess 回退
     int refine_gpu = 0;            // 0/1: refine 的 4 路二值化+闭运算走 CUDA kernel(默认关, --refine-gpu 开)
     int threads = 0;               // CPU 段线程池大小; 0 = 自动(硬件并发数, NX 上 6)
+    int dlacore = -1;              // Orin: >=0 时从 ONNX 建引擎时启用 DLA core (Orin NX 1 个)
+    int int8 = 0;                  // 1 = 从 ONNX 建引擎用 INT8 校准; 0 = 走 FP16(默认, 兼容 NX)
+    int refine_gpu_down1 = 0;      // GPU refine 的降采样阈值(0=用平台默认; -1=不降采样)
+    int refine_gpu_down2 = 0;
 
     // —— 预测瞄准/弹道参数(步兵场景: 弹丸飞行时间 + 帧龄补偿) ——
     double bullet_v0_mps = 0.0;    // 弹丸初速 m/s; 0 = 关闭弹道/飞行时间补偿(只补帧龄与处理延迟)
@@ -252,6 +256,14 @@ int main(int argc, char** argv) {
             if (v >= 0) cfg.refine_gpu = (v != 0) ? 1 : 0;
             v = json_get_number(pj, "threads", -1);
             if (v >= 0) cfg.threads = static_cast<int>(v);
+            v = json_get_number(pj, "dlacore", -2);
+            if (v >= -1) cfg.dlacore = static_cast<int>(v);
+            v = json_get_number(pj, "int8", -1);
+            if (v >= 0) cfg.int8 = (v != 0) ? 1 : 0;
+            v = json_get_number(pj, "refine_gpu_down1", -2);
+            if (v != -2) cfg.refine_gpu_down1 = static_cast<int>(v);
+            v = json_get_number(pj, "refine_gpu_down2", -2);
+            if (v != -2) cfg.refine_gpu_down2 = static_cast<int>(v);
             v = json_get_number(pj, "imu_fresh_max_age", -1);
             if (v > 0) cfg.imu_fresh_max_age = v;
             // —— 预测瞄准/弹道(可被 params.json 覆盖, 命令行优先级更高) ——
@@ -285,11 +297,40 @@ int main(int argc, char** argv) {
         else if (a == "--cpu-preprocess") cfg.preprocess_gpu = false;
         else if (a == "--refine-gpu") cfg.refine_gpu = 1;
         else if (a == "--threads" && i + 1 < argc) cfg.threads = std::atoi(argv[++i]);
+        else if (a == "--dlacore" && i + 1 < argc) cfg.dlacore = std::atoi(argv[++i]);
+        else if (a == "--int8") cfg.int8 = 1;
+        else if (a == "--fp16") cfg.int8 = 0;
+        else if (a == "--refine-gpu-down" && i + 2 < argc) {
+            cfg.refine_gpu_down1 = std::atoi(argv[++i]);
+            cfg.refine_gpu_down2 = std::atoi(argv[++i]);
+        }
         else if (a == "--stream-every" && i + 1 < argc) cfg.stream_every = std::atoi(argv[++i]);
         else if (a == "--stream-max-width" && i + 1 < argc) cfg.stream_max_width = std::atoi(argv[++i]);
         else if (a == "--v0" && i + 1 < argc) cfg.bullet_v0_mps = std::atof(argv[++i]);
         else if (a == "--latency-ms" && i + 1 < argc) cfg.latency_ms = std::atof(argv[++i]);
         else if (a == "--drag-k" && i + 1 < argc) cfg.drag_k = std::atof(argv[++i]);
+    }
+
+    // ———— 平台检测: 区分 Xavier NX(Volta) / Orin(Ampere) ————
+    //  读 /proc/device-tree/model 判断, 决定默认 refine 降采样阈值。
+    //  Xavier NX: 单核弱 -> 大 ROI 降采样 256/512; Orin: A78AE 单核快 -> 不降采样(0/0)。
+    {
+        std::string model;
+        {
+            std::ifstream mf("/proc/device-tree/model");
+            if (mf.good()) {
+                std::stringstream ss; ss << mf.rdbuf();
+                model = ss.str();
+            }
+        }
+        const bool is_orin = (model.find("Orin") != std::string::npos);
+        if (cfg.refine_gpu_down1 == 0 && cfg.refine_gpu_down2 == 0) {
+            if (is_orin) { cfg.refine_gpu_down1 = -1; cfg.refine_gpu_down2 = -1; } // 不降采样
+            else { cfg.refine_gpu_down1 = 256; cfg.refine_gpu_down2 = 512; }       // NX 原阈值
+        }
+        std::fprintf(stderr, "[plat] %s | refine 降采样阈值 %d/%d\n",
+                     is_orin ? "Orin (Ampere)" : "Xavier NX (Volta)",
+                     cfg.refine_gpu_down1, cfg.refine_gpu_down2);
     }
 
     // 1. 加载内参
@@ -318,6 +359,8 @@ int main(int argc, char** argv) {
     dcfg.engine_path = cfg.engine_path;
     dcfg.onnx_path = cfg.onnx_path;
     dcfg.preprocess_gpu = cfg.preprocess_gpu;
+    dcfg.dlacore = cfg.dlacore;
+    dcfg.int8 = cfg.int8 != 0;
     if (!detector.init(dcfg)) {
         std::fprintf(stderr, "[FATAL] 检测器初始化失败\n");
         return 1;
@@ -334,6 +377,12 @@ int main(int argc, char** argv) {
     }
     ThreadPool pool(pool_threads);
     if (cfg.refine_gpu) refine_set_gpu_enabled(true);
+    {
+        int d1 = cfg.refine_gpu_down1, d2 = cfg.refine_gpu_down2;
+        if (d1 < 0) d1 = 0;   // -1 表示不降采样 -> 传 0
+        if (d2 < 0) d2 = 0;
+        refine_set_downsample(d1, d2);
+    }
     std::fprintf(stderr, "[pool] CPU 线程池 %d 线程 | refine GPU %s\n",
                  pool.threads(), cfg.refine_gpu ? "on" : "off");
 
@@ -369,6 +418,8 @@ int main(int argc, char** argv) {
         cfg.refine_mode >= 1 ? "on" : "off",
         cfg.refine_gpu ? "+CUDA" : "",
         cfg.threads > 0 ? "explicit" : "auto");
+    std::fprintf(stderr, "[cfg2] dlacore=%d int8=%d refine_down=%d/%d\n",
+                 cfg.dlacore, cfg.int8, cfg.refine_gpu_down1, cfg.refine_gpu_down2);
 
     // 6.5 HTTP MJPEG 推流(可选)
     StreamServer stream;

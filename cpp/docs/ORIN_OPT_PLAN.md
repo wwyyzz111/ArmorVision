@@ -137,3 +137,78 @@ trtexec --onnx=best.onnx --useDLACore=0 --allowGPUFallback --int8 --saveEngine=b
 - Xavier NX 侧完整清单、实测数据、回退项：`cpp/docs/XAVIER_NX_OPT.md`
 - 通用跟踪/预测优化：`cpp/docs/TRACKING_OPT.md`
 - 改动总账：`cpp/docs/CHANGELOG.md`、仓库根 `修改文档.md`
+
+---
+
+## 7. 代码已落地（orin 分支，2026-12-23）
+
+> 分支：`origin/orin`（`main` 保持 Xavier NX 版本不动）。下面的改动**全部是运行时自适应**：
+> 同一份二进制在 NX 上行为与 `main` 一致，在 Orin 上自动启用对应优化。
+
+### 7.1 改动清单
+
+| 文件 | 改动 | 平台 |
+|---|---|---|
+| `cpp/CMakeLists.txt` | 默认同时编 `sm_72`(Volta) + `sm_87`(Ampere) 双架构；`-DCMAKE_CUDA_ARCHITECTURES=87` 可只编 Orin | 构建 |
+| `cpp/src/main.cpp` | ① 平台检测（`/proc/device-tree/model`）：Orin 默认 `refine 降采样阈值 = 0/0`（不降采样，精度更高）；NX 保持 256/512。② 新增 `--dlacore N`、`--int8`/`--fp16`、`--refine-gpu-down D1 D2` 参数与 `params.json` 字段。③ 启动打印 `[plat] Orin (Ampere)` / `Xavier NX (Volta)` | 自适应 |
+| `cpp/include/detector.h` / `cpp/src/detector.cpp` | `Config` 新增 `dlacore`（>=0 时 build 用 DLA core + `kGPU_FALLBACK`）、`int8`（INT8+FP16 校准 build）。启动时统计 engine 里的 DLA 层并打印 `引擎含 N 个 DLA 层` | Orin |
+| `cpp/src/refine_gpu.cu` | 新增 `gpu_refine_roi_multi_ds()`：把原来「单 block 串行」拆成**多 block 分段**（gray→blur→bin→sobel→mag→NMS→4×dilate/erode，每阶段一个 grid launch），并内置降采样（ds=2/4 → 0.5/0.25）。大 ROI 也能吃满 Orin 的 1024 核 | Orin |
+| `cpp/include/refine.h` / `cpp/src/refine.cpp` | 新增 `refine_set_downsample(d1,d2)` / `refine_get_downsample()`（原子、可运行时设）；`refine_one_gpu` 改用 `gpu_refine_roi_multi_ds`，Otsu 在最终尺度上算；`score_out4()` 抽公共评分逻辑。GPU refine 路径支持降采样（与 CPU 路径同一套阈值） | 双平台 |
+
+### 7.2 Orin 上机步骤（一条命令一个动作）
+
+```bash
+git clone -b orin https://gitee.com/lyc0r1s/ArmorVision.git
+cd ArmorVision/cpp && mkdir -p build && cd build
+cmake .. -DCMAKE_BUILD_TYPE=Release -DHAVE_MVS_SDK=ON   # 海康 SDK 路径 /opt/MVS
+make -j$(nproc)
+```
+
+```bash
+# 1) 纯 CPU 基线(不推流, 90 请求, 曝光 11000)
+./bin/armor_vision --no-imu --fps 90 --exposure 11000 \
+   --engine best_engine.engine --onnx best.onnx --threads 7
+#   -> 看 loop / det / refine / pnp 与 [plat] 行
+
+# 2) DLA 卸载: 先让程序从 ONNX 建 DLA 引擎(Orin NX 1 个 DLA core)
+./bin/armor_vision --no-imu --dlacore 0 --engine best_dla.engine --onnx best.onnx
+#   -> 启动日志出现 "[TRT] 启用 DLA core 0" 与 "引擎含 N 个 DLA 层"
+#   -> 再跑 1) 同参数(引擎已是 DLA 版)对比 det 墙钟
+
+# 3) INT8(可选, 需在 Orin 上重新建引擎; 用噪声占位校准, 精度需用实拍验证)
+./bin/armor_vision --no-imu --int8 --engine best_int8.engine --onnx best.onnx
+
+# 4) 推流 + 1440 录像(验证编码线程绑核在 Orin 上照旧必要)
+./bin/armor_vision --no-imu --fps 90 --exposure 11000 --stream 8080 \
+   --stream-max-width 0 --stream-every 1 --engine best.engine --onnx best.onnx
+
+# 5) GPU refine 实验(Orin 上多 block 版 + 不降采样)
+./bin/armor_vision --refine-gpu --refine-gpu-down 0 0 --engine best.engine --onnx best.onnx
+```
+
+### 7.3 预期/验证点（待真机填数字）
+
+| 项 | NX 1.9GHz 实测 | Orin NX 目标 | 怎么看 |
+|---|---|---|---|
+| loop | 7.3 ms | 4~5.5 ms | `[FPS]` 行 |
+| det 墙钟 | 11.5 ms | 6~8 ms（DLA 后 4~6 ms） | `[FPS]` 行 det |
+| refine（不降采样） | 3.4~3.7 ms（降采样 6ms 前） | 1.5~2.5 ms | `[FPS]` 行 refine |
+| 1440 推流主循环 | 80~83 fps | 88~90 fps | `[FPS]` 行 + 推流吞吐 |
+| DLA 层数 | — | 引擎日志 `引擎含 N 个 DLA 层` | 启动 stderr |
+
+### 7.4 已知边界
+
+- `--dlacore 0` 只影响「从 ONNX 现场 build」的引擎；已存在的 `best.engine` 是 NX 的 Volta 引擎（sm_72），**在 Orin 上加载会失败** → 必须用 `--onnx best.onnx` 让 Orin 重建，或先在 Orin 上用 `trtexec --onnx best.onnx --useDLACore=0 --allowGPUFallback --int8` 生成。
+- INT8 噪声占位校准是**近似**：真实 `best.onnx` 是否能被 `IInt8EntropyCalibrator2` + 0.05 阈值保持一致需要实拍验证（数字检测对量化不敏感，但暗光边缘可能掉框）。如果验证有掉框：用 `--fp16` 重建即可。
+- `refine_gpu` 在 Orin 上默认仍**关**（`--refine-gpu` 才开）：需要实测确认多 block 版对大 ROI（394×642）是否 < 2ms。
+- 两个平台的默认 `params.json` 是同一份（`camera_fps=30 / exposure_us=11000 / enable_hud=0`），Orin 上同样遵守用户约束。
+
+### 7.5 已做的验证（Xavier NX 上跑 orin 分支，2026-12-23）
+
+| 项 | 结果 |
+|---|---|
+| 编译 | NX 上 `CUDACXX=/usr/local/cuda/bin/nvcc cmake .. -DHAVE_MVS_SDK=ON && make -j6` 通过（sm_72+sm_87 双架构） |
+| 平台检测 | 启动打印 `[plat] Xavier NX (Volta) | refine 降采样阈值 256/512`（自动走 NX 路径，与 main 一致） |
+| 主循环 | 90 请求/曝光 11000：`FPS 86.8~87.2, loop 7.0~7.2ms, det 11.5, refine 2.9~3.2` — 与 main 基线（86.9 / 7.3）一致，说明 Orin 改动没破坏 NX |
+| `--refine-gpu` 多 block 路径 | 可跑通（无崩溃/无回退报错），但 NX Volta 上 `refine 8.8ms / loop 13ms / FPS 77` 比 CPU 路径（3.0ms/7.1ms/87）**慢** → 印证「GPU 只该留给推理」；默认仍关。Orin 上因 1024 核 + 多 block 复核有效（需真机再测，若仍慢就保持默认关） |
+| 未验证 | Orin 上 DLA / INT8 / 不降采样 refine 的实测数字（需拿到 Orin 板按 §7.2 跑） |

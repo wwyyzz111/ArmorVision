@@ -55,6 +55,13 @@ public:
         int num_keypoints = 4;   // YOLO Pose 输出每目标 4 个关键点
         int top_k = 512;         // 置信度 Top-K 候选数(超过则 nth_element 截断)
         bool preprocess_gpu = true;  // true=GPU 预处理(CUDA kernel); false=CPU 预处理
+        // —— Jetson Orin: DLA 离线卸载(Orin NX 有 1× NVDLA v2; Xavier NX 的 DLA 不支持 INT8) ——
+        // 用 trtexec --useDLACore=0 --allowGPUFallback 生成 DLA 引擎加载即可;
+        // 若 engine 实际跑在 DLA 上, TRT 8.5/10 的 deserialize 会自动激活 DLA(Fallback 到 GPU 的层也自动)。
+        // dlacore = -1 不启用(默认); >=0 时 build 阶段强制用该 DLA; detect 阶段读引擎内置的 DLA 配置。
+        int dlacore = -1;
+        bool dlafallback = true;     // 允许 DLA 不支持的层回落到 GPU
+        bool int8 = true;            // 从 ONNX 现场 build 时是否用 INT8(默认) 还是 FP16
     };
 
     Detector();
@@ -93,6 +100,7 @@ private:
     std::unique_ptr<nvinfer1::IRuntime> runtime_;
     std::unique_ptr<nvinfer1::ICudaEngine> engine_;
     std::unique_ptr<nvinfer1::IExecutionContext> context_;
+    std::unique_ptr<void, void(*)(void*)> calib_{nullptr, [](void*){}};   // INT8 校准器(建引擎期间存活)
 
     Config cfg_;
     void* input_buf_ = nullptr;      // device

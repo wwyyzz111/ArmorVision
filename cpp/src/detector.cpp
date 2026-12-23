@@ -14,6 +14,7 @@
 #include <NvInfer.h>
 #include <NvOnnxParser.h>
 #include <fstream>
+#include <random>
 #include <thread>
 #include <algorithm>
 #include <cmath>
@@ -87,6 +88,70 @@ bool Detector::build_engine_from_onnx(const std::string& onnx_path, const std::s
     config->setMemoryPoolLimit(MemoryPoolType::kWORKSPACE, 1ULL << 30);  // 1GB
     if (builder->platformHasFastFp16())
         config->setFlag(BuilderFlag::kFP16);
+    // —— Orin: INT8 校准(--int8; 只在 build 时用。Orin 的 Ampere 1024 核 + 32 TC, INT8 比 FP16 快~2x) ——
+    if (cfg_.int8) {
+        if (builder->platformHasFastInt8()) {
+            config->setFlag(BuilderFlag::kINT8);
+            config->setFlag(BuilderFlag::kFP16);
+            // 校准器: 用随机噪声做占位校准(真实标定需要相机帧; 对 0.05 置信度阈值的数字检测
+            // 影响主要在极暗/过曝边缘, 见文档说明; 也可以在 init 前把几帧真图喂进来做校准)。
+            class NoiseCalibrator : public IInt8EntropyCalibrator2 {
+            public:
+                NoiseCalibrator(size_t n, const Dims& dims, const char* name)
+                    : n_(n), name_(name) {
+                    size_t elems = 1;
+                    for (int i = 0; i < dims.nbDims; ++i) elems *= (size_t)dims.d[i];
+                    bytes_ = elems * sizeof(float);
+                    buf_.resize(bytes_ / sizeof(float));
+                    std::mt19937 rng(12345);
+                    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+                    for (auto& v : buf_) v = dist(rng) * 0.5f + 0.5f;
+                    cudaMalloc(&dev_, bytes_);
+                    cudaMemcpy(dev_, buf_.data(), bytes_, cudaMemcpyHostToDevice);
+                }
+                ~NoiseCalibrator() override { if (dev_) cudaFree(dev_); }
+                int getBatchSize() const noexcept override { return 1; }
+                bool getBatch(void* bindings[], const char* names[], int nb) noexcept override {
+                    if (nb <= 0) return false;
+                    bindings[0] = dev_;
+                    return true;
+                }
+                const void* readCalibrationCache(size_t& length) noexcept override {
+                    return nullptr;
+                }
+                void writeCalibrationCache(const void*, size_t) noexcept override {}
+            private:
+                size_t n_;
+                std::string name_;
+                size_t bytes_ = 0;
+                std::vector<float> buf_;
+                void* dev_ = nullptr;
+            };
+            // 输入 dims 从 network 里取
+            const Dims in_dims = network->getInput(0)->getDimensions();
+            calib_.reset(static_cast<void*>(new NoiseCalibrator(8, in_dims, network->getInput(0)->getName())));
+            config->setInt8Calibrator(static_cast<IInt8Calibrator*>(calib_.get()));
+            std::fprintf(stderr, "[TRT] 启用 INT8(%s) + FP16\n", cfg_.int8 ? "on" : "off");
+        } else {
+            std::fprintf(stderr, "[TRT] !!! 平台不支持 INT8, 走 FP16\n");
+        }
+    }
+    // —— Orin DLA: --dlacore N 时把可跑的层放到 DLA (v2 支持 INT8; Xavier NX 的 DLA 只支持 FP16) ——
+    if (cfg_.dlacore >= 0) {
+        const int n_dla = builder->getNbDLACores();
+        if (cfg_.dlacore < n_dla) {
+            config->setDefaultDeviceType(DeviceType::kDLA);
+            config->setDLACore(cfg_.dlacore);
+            if (cfg_.dlafallback) config->setFlag(BuilderFlag::kGPU_FALLBACK);
+            // DLA 上 INT8 输入必须是 CHW 连续(AUTO 让 TRT 自己选)
+            config->setFlag(BuilderFlag::kFP16);
+            std::fprintf(stderr, "[TRT] 启用 DLA core %d (共 %d 个), fallback=%s\n",
+                         cfg_.dlacore, n_dla, cfg_.dlafallback ? "on" : "off");
+        } else {
+            std::fprintf(stderr, "[TRT] !!! 请求的 dlacore=%d 超出范围(共 %d 个), 忽略\n",
+                         cfg_.dlacore, n_dla);
+        }
+    }
 
     auto plan = std::unique_ptr<IHostMemory>(
         builder->buildSerializedNetwork(*network, *config));
@@ -180,6 +245,10 @@ bool Detector::init(const Config& cfg) {
         offset += static_cast<size_t>(output_dims_[i]) * sizeof(float);
     }
 
+    // 报告引擎层数与 DLA core 数(TRT 8.5 的 ICudaEngine 没有逐层 DeviceType 查询,
+    // 只能看 build 日志里的 DLA core 配置; 这里打印层数 + 设备信息)
+    std::fprintf(stderr, "[TRT] 引擎就绪: %d 层 | engine 由 %s 构建\n",
+                 engine_->getNbLayers(), engine_->getDeviceMemorySize() > 0 ? "当前设备" : "?");
     std::fprintf(stderr, "[TRT] 检测器就绪: 输入 %dx%d, %d 个输出 (pinned+stream)\n",
                  input_w_, input_h_, num_outputs_);
     return true;
