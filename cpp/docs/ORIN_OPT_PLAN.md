@@ -160,8 +160,9 @@ trtexec --onnx=best.onnx --useDLACore=0 --allowGPUFallback --int8 --saveEngine=b
 ```bash
 git clone -b orin https://gitee.com/lyc0r1s/ArmorVision.git
 cd ArmorVision/cpp && mkdir -p build && cd build
-cmake .. -DCMAKE_BUILD_TYPE=Release -DHAVE_MVS_SDK=ON   # 海康 SDK 路径 /opt/MVS
+CUDACXX=/usr/local/cuda/bin/nvcc cmake .. -DCMAKE_BUILD_TYPE=Release -DHAVE_MVS_SDK=ON
 make -j$(nproc)
+# 只想要 Orin 架构: cmake .. -DCMAKE_CUDA_ARCHITECTURES=87 ...
 ```
 
 ```bash
