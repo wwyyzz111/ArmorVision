@@ -112,3 +112,16 @@
 3. **高速切换（2→14 rad/s 阶跃）** 瞬态 1~2 帧 2~3°（无模型突变，未专门优化）。
 4. **Python 版 `main.py` 未同步** `aim_pipeline` 与异步流水；上板以 C++ 为准。
 5. `sim` 为合成观测（无检测漏检/角点抖动/姿态误差），实机精度以炮位标定与实弹为准。
+
+---
+
+## 六、面向 Xavier NX 的专项优化 + Orin 迁移研究（2026-12-23 新增）
+
+新增两份文档（`cpp/docs/`）：
+
+| 文档 | 内容 |
+|---|---|
+| `XAVIER_NX_OPT.md` | Xavier NX 专属优化清单：硬件/软件基线（L4T R35.6.0、CUDA 11.4、TRT 8.5.2.2、OpenCV 4.5.4、`MODE_20W_6CORE`）、10 条优化（CPU 调频 1.9 GHz −30%、GPU letterbox kernel、TRT 异步 submit/collect、pinned 双槽零拷贝、大 ROI 降采样 58.6→6.0 ms、框间并行线程池、HUD 外移编码线程、编码线程 nice19+绑核+留核 1440 推流 48→80 fps、`stream_max_width=0`、`has_clients` 门控）、7 条回退项、NX 上还能榨的 1 条（NVJPG 硬编）、实测总表、迁移 Orin 前体检表 |
+| `ORIN_OPT_PLAN.md` | Orin 研究（纸面 + 待实测）：Xavier NX / Orin NX 16GB / 8GB / AGX Orin 规格对比；现有 NX 优化在 Orin 上的命运（照旧/重做/重估）；Orin 专属优化按收益排序（DLA v2 离线卸载、Ampere 2:4 稀疏、TF32/BF16、LPDDR5 102.4 GB/s 收益、JetPack 6/TRT 10、NVENC 硬编替代 NVJPG、PVA 不划算）；迁移风险与检查清单；建议实验顺序 |
+
+核心结论：Orin NX 16GB 与 Xavier NX **引脚兼容**（260-pin SO-DIMM）；最大收益在 **CPU**（8 核 A78AE 2.0 GHz vs 6 核 Carmel 1.42/1.9 GHz）→ 预计 loop 7.3→4~5.5 ms、det 11.5→6~8 ms；Orin NX **无 NVJPG 硬件 JPEG**（编码线程绑核优化照旧必要），但有 1× NVDLA v2（20 TOPS，需实测 YOLO Pose 算子覆盖率）与 LPDDR5 102.4 GB/s。
