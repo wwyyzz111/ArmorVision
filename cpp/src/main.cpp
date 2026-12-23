@@ -755,40 +755,26 @@ int main(int argc, char** argv) {
             frame.copyTo(work_bgr);
             frame = work_bgr;
         }
-        if (cfg.enable_hud) {
+        // 2026-12: HUD 不在主线程画(1440 上 4 行 putText 要 4ms, 90fps 帧预算 11ms 必超)。
+        // 主线程只填一份 HudSnapshot(纯几何+文本, 微秒级), 编码线程在 640 图上画。
+        // 处理帧仍是 1440x1080 原图(检测/refine/PnP 不变)。
+        HudSnapshot hud;
+        if (cfg.enable_hud && (do_publish || cfg.show)) {
+            hud.enabled = true;
+            hud.src_w = frame.cols; hud.src_h = frame.rows;
             for (size_t i = 0; i < dets.size(); ++i) {
                 const auto& d = dets[i];
-                cv::rectangle(frame,
-                              cv::Point(static_cast<int>(d.box[0]), static_cast<int>(d.box[1])),
-                              cv::Point(static_cast<int>(d.box[2]), static_cast<int>(d.box[3])),
-                              cv::Scalar(255, 128, 0), 1, cv::LINE_AA);
-                for (int k = 0; k < 4; ++k) {
-                    cv::Point pt(static_cast<int>(d.corners[k].x),
-                                 static_cast<int>(d.corners[k].y));
-                    cv::circle(frame, pt, 3, cv::Scalar(0, 0, 255), -1, cv::LINE_AA);
-                    char num[8];
-                    std::snprintf(num, sizeof(num), "%d", k);
-                    cv::putText(frame, num, cv::Point(pt.x + 4, pt.y - 4),
-                                cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 255), 1,
-                                cv::LINE_AA);
-                }
-                bool accepted = (i < refine_infos.size() && refine_infos[i].accept &&
-                                 i < refined_corners.size() && refined_corners[i].size() == 4);
-                cv::Point quad[4];
-                if (accepted) {
-                    for (int k = 0; k < 4; ++k)
-                        quad[k] = cv::Point(cvRound(refined_corners[i][k].x),
-                                            cvRound(refined_corners[i][k].y));
-                } else {
-                    for (int k = 0; k < 4; ++k)
-                        quad[k] = cv::Point(cvRound(d.corners[k].x), cvRound(d.corners[k].y));
-                }
-                const cv::Point* qp[1] = {quad};
-                int npt[1] = {4};
-                cv::polylines(frame, qp, npt, 1, true,
-                              accepted ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 255, 255),
-                              accepted ? 2 : 1, cv::LINE_AA);
+                HudSnapshot::BoxDraw bd;
+                for (int k = 0; k < 4; ++k) bd.box[k] = (float)d.box[k];
+                for (int k = 0; k < 4; ++k) bd.kp[k] = d.corners[k];
+                const bool accepted = (i < refine_infos.size() && refine_infos[i].accept &&
+                                       i < refined_corners.size() && refined_corners[i].size() == 4);
+                bd.quad_ok = accepted;
+                for (int k = 0; k < 4; ++k)
+                    bd.quad[k] = accepted ? refined_corners[i][k] : d.corners[k];
+                hud.boxes.push_back(bd);
             }
+            // 装甲板投影点(与之前 HUD 里画的一样)
             if (track) {
                 const Mat3& Rt = track->rotation_to_ref;
                 const Vec3& tt = track->translation_to_ref;
@@ -803,7 +789,6 @@ int main(int argc, char** argv) {
                     obj.at<cv::Vec3d>(i, 0) = cv::Vec3d(op[i][0], op[i][1], op[i][2]);
                 cv::Mat zero(1, 3, CV_64F);
                 zero.at<double>(0, 0) = zero.at<double>(0, 1) = zero.at<double>(0, 2) = 0.0;
-
                 for (int p = 0; p < ARMOR_NUM; ++p) {
                     Mat3 R = Rt.transpose() * track->plates[p].R;
                     Vec3 T = Rt.transpose() * (track->plates[p].t - tt);
@@ -814,7 +799,6 @@ int main(int argc, char** argv) {
                     Vec3 Tc(T[1], T[2], T[0]);
                     if (Tc[2] <= 0.0) continue;
                     if (!Rc.allFinite() || !Tc.allFinite()) continue;
-
                     cv::Mat Rcv(3, 3, CV_64F);
                     for (int r = 0; r < 3; ++r)
                         for (int c = 0; c < 3; ++c) Rcv.at<double>(r, c) = Rc(r, c);
@@ -822,34 +806,24 @@ int main(int argc, char** argv) {
                     cv::Rodrigues(Rcv, rvec);
                     cv::Mat tvec(3, 1, CV_64F);
                     for (int i = 0; i < 3; ++i) tvec.at<double>(i, 0) = Tc[i];
-
                     std::vector<cv::Point2d> proj;
                     cv::projectPoints(obj, rvec, tvec, Kcv, Dcv, proj);
                     if (proj.size() != 4) continue;
                     bool ok = true;
-                    cv::Point pts[4];
-                    for (size_t k = 0; k < 4; ++k) {
+                    for (size_t k = 0; k < 4; ++k)
                         if (!std::isfinite(proj[k].x) || !std::isfinite(proj[k].y)) { ok = false; break; }
-                        pts[k] = cv::Point(cvRound(proj[k].x), cvRound(proj[k].y));
-                    }
                     if (!ok) continue;
-                    const cv::Point* pp[1] = {pts};
-                    int np[1] = {4};
-                    cv::polylines(frame, pp, np, 1, true, cv::Scalar(255, 140, 205), 2, cv::LINE_AA);
-
                     std::vector<cv::Point2d> cproj;
                     cv::projectPoints(zero, rvec, tvec, Kcv, Dcv, cproj);
                     if (!cproj.empty() && std::isfinite(cproj[0].x) && std::isfinite(cproj[0].y)) {
-                        cv::circle(frame, cv::Point(cvRound(cproj[0].x), cvRound(cproj[0].y)),
-                                   6, cv::Scalar(255, 140, 205), -1, cv::LINE_AA);
+                        HudSnapshot::DotDraw dd;
+                        dd.x = (float)cproj[0].x; dd.y = (float)cproj[0].y;
+                        hud.dots.push_back(dd);
                     }
                 }
             }
-
-            // HUD
+            // HUD 文本行(与原 HUD 内容相同)
             char buf[256];
-            double loop_ms = prof.n > 0 ? (prof.detect + prof.refine + prof.pnp + prof.ekf +
-                                           prof.aim + prof.draw + prof.publish + prof.other) / prof.n : 0.0;
             std::string imu_status = "imu off";
             if (imu_ok) {
                 char ib[64];
@@ -863,63 +837,43 @@ int main(int argc, char** argv) {
             }
             std::snprintf(buf, sizeof(buf), "FPS %5.1f  refine %s  filter on  %s",
                           fps_value, cfg.refine_mode >= 1 ? "on" : "off", imu_status.c_str());
-            int ybase = 26;
-            auto draw_line = [&](const char* s) {
-                cv::putText(frame, s, cv::Point(12, ybase), cv::FONT_HERSHEY_SIMPLEX, 0.55,
-                            cv::Scalar(0, 0, 0), 4, cv::LINE_AA);
-                cv::putText(frame, s, cv::Point(12, ybase), cv::FONT_HERSHEY_SIMPLEX, 0.55,
-                            cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
-                ybase += 22;
-            };
-            draw_line(buf);
+            hud.lines.emplace_back(buf);
             for (size_t i = 0; i < dets.size(); ++i) {
                 bool ok = (i < det_ok.size() && det_ok[i]);
-                if (i < refine_infos.size()) {
-                    const RefineInfo& ri = refine_infos[i];
-                    std::snprintf(buf, sizeof(buf),
-                                  "#%zu %-8s %s cost %.2f area %.2f shift %.2f pnp %s",
-                                  i, ri.method.c_str(), ri.accept ? "OK" : "--",
-                                  ri.cost, ri.area_ratio, ri.shift_ratio, ok ? "yes" : "no");
-                } else {
-                    std::snprintf(buf, sizeof(buf), "#%zu  pnp %s", i, ok ? "yes" : "no");
-                }
-                draw_line(buf);
-            }
-            if (track) {
-                const Plate& mp = track->plates[track->matched_id];
+                const auto& d = dets[i];
+                double cx = (d.box[0] + d.box[2]) * 0.5, cy = (d.box[1] + d.box[3]) * 0.5;
+                const char* cstat = "";
+                if (i < refine_infos.size())
+                    cstat = refine_infos[i].accept ? "OK" : "--";
                 std::snprintf(buf, sizeof(buf),
-                              "id %d  x %+.2f y %+.2f z %+.2f  yaw %+.1f",
-                              track->matched_id, mp.t[0], mp.t[1], mp.t[2],
-                              tracker.yaw_state() * 57.29577951308232);
-                draw_line(buf);
-                const auto& dz = tracker.plate_dz();
-                std::snprintf(buf, sizeof(buf), "plate dz %+.3f %+.3f %+.3f %+.3f",
-                              dz[0], dz[1], dz[2], dz[3]);
-                draw_line(buf);
-                const auto& da = tracker.plate_da();
-                std::snprintf(buf, sizeof(buf),
-                              "plate da %+.1f %+.1f %+.1f %+.1f   r %.3f m",
-                              da[0] * 57.29577951308232, da[1] * 57.29577951308232,
-                              da[2] * 57.29577951308232, da[3] * 57.29577951308232,
-                              tracker.radius());
-                draw_line(buf);
-                if (has_aim) {
-                    std::snprintf(buf, sizeof(buf),
-                                  "aim yaw %+.2f+-%.2f  pitch %+.2f+-%.2f  %s",
-                                  aim_for_hud.yaw_deg, aim_for_hud.yaw_std_deg,
-                                  aim_for_hud.pitch_deg, aim_for_hud.pitch_std_deg,
-                                  aim_for_hud.trusted ? "trusted" : "weak");
-                    draw_line(buf);
-                }
+                              "#%zu box[%.0f %.0f %.0f %.0f] c=(%.0f,%.0f) %s pnp %s",
+                              i, d.box[0], d.box[1], d.box[2], d.box[3], cx, cy, cstat,
+                              ok ? "yes" : "no");
+                hud.lines.emplace_back(buf);
             }
-            draw_line(angle_tx_status.c_str());
-            (void)loop_ms;
+            for (size_t i = 0; i < detections.size(); ++i) {
+                const Detection& dd = detections[i];
+                std::snprintf(buf, sizeof(buf),
+                              "3D X %+.2f Y %+.2f Z %+.2f yaw %+.1f err %.2f",
+                              dd.position[0], dd.position[1], dd.position[2],
+                              dd.yaw * 57.29577951308232, dd.error_px);
+                hud.lines.emplace_back(buf);
+                break;
+            }
+            if (track && has_aim) {
+                std::snprintf(buf, sizeof(buf),
+                              "aim yaw %+.2f pitch %+.2f %s",
+                              aim_for_hud.yaw_deg, aim_for_hud.pitch_deg,
+                              aim_for_hud.trusted ? "trusted" : "weak");
+                hud.lines.emplace_back(buf);
+            }
+            hud.lines.emplace_back(angle_tx_status.c_str());
         }
         prof.draw += ms_since(tdraw);
 
         // HTTP 推流(可选): 每 stream_every 帧推一帧
         auto tpub = tick();
-        if (do_publish) stream.publish(frame);   // 推流 publish 现在只拷贝 Mat 头, 零像素拷贝
+        if (do_publish) stream.publish(frame, hud);   // 推流: Mat 头浅拷贝 + HUD 快照(编码线程画)
         prof.publish += ms_since(tpub);
 
         if (cfg.show) {

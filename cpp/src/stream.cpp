@@ -85,15 +85,24 @@ bool StreamServer::start(int port, int max_width, int quality) {
 
 void StreamServer::publish(const cv::Mat& bgr) {
     if (!running_.load() || bgr.empty()) return;
-    // 没有客户端在线时直接丢弃: 编码线程逐帧 resize + JPEG 在 ARM 上很贵,
-    // 没人看的时候这些计算全是白烧 CPU(真机 80fps 调优关键点)。
     if (client_count_.load() <= 0) return;
-    // 零拷贝: 只拷贝 Mat 头(引用计数 +1), 像素数据由 cv::Mat 共享(引用计数保活);
-    // 编码线程只读不写, 主线程下一帧不会原地改上一帧像素, 安全。
     {
         std::lock_guard<std::mutex> lk(mtx_);
         pending_ = bgr;          // 浅拷贝, 覆盖上一帧未编码的旧图(最新帧优先)
         has_pending_ = true;
+        pending_hud_ = HudSnapshot{};   // 无 HUD
+    }
+    cv_.notify_one();
+}
+
+void StreamServer::publish(const cv::Mat& bgr, const HudSnapshot& hud) {
+    if (!running_.load() || bgr.empty()) return;
+    if (client_count_.load() <= 0) return;
+    {
+        std::lock_guard<std::mutex> lk(mtx_);
+        pending_ = bgr;
+        has_pending_ = true;
+        pending_hud_ = hud;
     }
     cv_.notify_one();
 }
@@ -130,6 +139,7 @@ void StreamServer::accept_loop() {
 void StreamServer::encode_loop() {
     while (!stop_.load()) {
         cv::Mat img;
+        HudSnapshot hud;
         {
             std::unique_lock<std::mutex> lk(mtx_);
             cv_.wait(lk, [this] { return stop_.load() || has_pending_; });
@@ -137,9 +147,10 @@ void StreamServer::encode_loop() {
             img = pending_;
             pending_.release();
             has_pending_ = false;
+            hud = pending_hud_;
         }
         if (client_count_.load() <= 0) continue;   // 最后一刻没客户端了, 跳过 JPEG(省 CPU)
-        std::vector<uchar> jpg = encode(img);
+        std::vector<uchar> jpg = encode(img, &hud);
         {
             static std::atomic<int> dbg{0};
             const int dc = ++dbg;
@@ -157,14 +168,58 @@ void StreamServer::encode_loop() {
     }
 }
 
-std::vector<uchar> StreamServer::encode(const cv::Mat& bgr) {
+// 在缩放后的图上画 HUD(编码线程里做, 不占主线程时间)。
+// snap 里的坐标是原图坐标, 这里统一乘 s 换算到缩放图。
+static void draw_hud_on(cv::Mat& img, const HudSnapshot& snap, double s) {
+    for (const auto& bx : snap.boxes) {
+        cv::Point p0((int)(bx.box[0] * s), (int)(bx.box[1] * s));
+        cv::Point p1((int)(bx.box[2] * s), (int)(bx.box[3] * s));
+        cv::rectangle(img, p0, p1, cv::Scalar(255, 128, 0), 1, cv::LINE_8);
+        for (int k = 0; k < 4; ++k) {
+            cv::Point pt((int)(bx.kp[k].x * s), (int)(bx.kp[k].y * s));
+            cv::circle(img, pt, 2, cv::Scalar(0, 0, 255), -1, cv::LINE_8);
+            char num[8];
+            std::snprintf(num, sizeof(num), "%d", k);
+            cv::putText(img, num, cv::Point(pt.x + 3, pt.y - 3),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.5, cv::Scalar(0, 0, 255), 1, cv::LINE_8);
+        }
+        cv::Point quad[4];
+        for (int k = 0; k < 4; ++k)
+            quad[k] = cv::Point((int)(bx.quad[k].x * s), (int)(bx.quad[k].y * s));
+        const cv::Point* qp[1] = {quad};
+        int npt[1] = {4};
+        cv::polylines(img, qp, npt, 1, true,
+                      bx.quad_ok ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 255, 255),
+                      bx.quad_ok ? 2 : 1, cv::LINE_8);
+    }
+    for (const auto& d : snap.dots) {
+        cv::circle(img, cv::Point((int)(d.x * s), (int)(d.y * s)),
+                   4, cv::Scalar(255, 140, 205), -1, cv::LINE_8);
+    }
+    int ybase = 22;
+    for (const auto& ln : snap.lines) {
+        cv::putText(img, ln, cv::Point(8, ybase), cv::FONT_HERSHEY_SIMPLEX, 0.62,
+                    cv::Scalar(0, 0, 0), 3, cv::LINE_8);
+        cv::putText(img, ln, cv::Point(8, ybase), cv::FONT_HERSHEY_SIMPLEX, 0.62,
+                    cv::Scalar(255, 255, 255), 1, cv::LINE_8);
+        ybase += 25;
+    }
+}
+
+std::vector<uchar> StreamServer::encode(const cv::Mat& bgr, const HudSnapshot* hud) {
     cv::Mat resized;
     const cv::Mat* src = &bgr;
+    double s = 1.0;
     if (max_width_ > 0 && bgr.cols > max_width_) {
         // 缩小到 max_width 再做 JPEG 编码(CPU 上缩小用 INTER_LINEAR 足够快, 原 INTER_AREA 在缩小倍数大时较慢)
-        double scale = static_cast<double>(max_width_) / bgr.cols;
-        cv::resize(bgr, resized, cv::Size(), scale, scale, cv::INTER_LINEAR);
+        s = static_cast<double>(max_width_) / bgr.cols;
+        cv::resize(bgr, resized, cv::Size(), s, s, cv::INTER_LINEAR);
         src = &resized;
+    }
+    if (hud && hud->enabled && !src->empty()) {
+        // 在缩放图上画 HUD(1440->640 后画, 字更清晰, 且完全不占主线程时间)
+        if (src == &bgr) { bgr.copyTo(resized); src = &resized; }
+        draw_hud_on(resized, *hud, s);
     }
     std::vector<uchar> buf;
     std::vector<int> params = {cv::IMWRITE_JPEG_QUALITY, quality_};
