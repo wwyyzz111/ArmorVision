@@ -121,6 +121,7 @@ constexpr double MAX_PREDICT_DT             = 0.5;   // 帧龄+延迟+飞行时�
 constexpr double OMEGA_DECAY_TAU_S          = 0.0;   // >0: 预测时角速度按 exp(-dt/tau) 衰减(停转场景用)
 constexpr double LOST_TIMEOUT_S             = 0.3;
 constexpr double MATCH_GATE_CHI2            = 15.0;
+constexpr int    MATCH_MISS_RESET_FRAMES    = 3;    // 有检测但连续 N 帧未匹配 -> 立即重置重捕获
 constexpr double OMEGA_MAX                  = 40.0;
 
 // ============================================================================

@@ -16,7 +16,7 @@
   "refine_gpu": 0,
   "threads": 0,
   "stream_every": 3,
-  "enable_hud": 0,
+  "enable_hud": 1,
   "bullet_v0_mps": 0,
   "latency_ms": 10,
   "drag_k": 0,

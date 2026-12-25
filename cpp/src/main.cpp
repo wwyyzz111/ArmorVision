@@ -723,6 +723,27 @@ int main(int argc, char** argv) {
             track = &track_local;
         }
 
+        // [DBG] 轨迹状态 vs 当前检测(临时诊断, 每 30 帧一次)
+        if (track && frames_done % 30 == 0) {
+            const Plate& mp = track->plates[track->matched_id];
+            double syaw = std::atan2(mp.R(1, 0), mp.R(0, 0)) * 57.2957795;
+            std::fprintf(stderr, "\n[TRK] dets=%zu matched=%d state=(%.2f,%.2f,%.2f) yaw=%.1f",
+                         dets.size(), track->matched_id, mp.t[0], mp.t[1], mp.t[2], syaw);
+            if (!detections.empty()) {
+                const Detection& d0 = detections[0];
+                std::fprintf(stderr, " | det=(%.2f,%.2f,%.2f) yaw=%.1f err=%.1f",
+                             d0.position[0], d0.position[1], d0.position[2],
+                             d0.yaw * 57.2957795, d0.error_px);
+            }
+            for (int k = 0; k < ARMOR_NUM; ++k) {
+                const Plate& pl = track->plates[k];
+                double ya = std::atan2(pl.R(1, 0), pl.R(0, 0)) * 57.2957795;
+                std::fprintf(stderr, " | p%d=(%.2f,%.2f,%.2f) y=%.0f",
+                             k, pl.t[0], pl.t[1], pl.t[2], ya);
+            }
+            std::fprintf(stderr, "\n");
+        }
+
         // —— 瞄准 + 开火 + 串口下发 ——
         auto ta = tick();
         std::string angle_tx_status = "TX --";
@@ -828,6 +849,9 @@ int main(int argc, char** argv) {
                 cv::Mat zero(1, 3, CV_64F);
                 zero.at<double>(0, 0) = zero.at<double>(0, 1) = zero.at<double>(0, 2) = 0.0;
                 for (int p = 0; p < ARMOR_NUM; ++p) {
+                    // 方案 A: 只画当前被观测(matched)那一块板的预测四边形;
+                    // 其余 3 块是固定 4 板 90°/半径 0.30m 模型推出的, 这台车几何不符会"飘"
+                    if (p != track->matched_id) continue;
                     Mat3 R = Rt.transpose() * track->plates[p].R;
                     Vec3 T = Rt.transpose() * (track->plates[p].t - tt);
                     Mat3 Rc;
@@ -851,6 +875,13 @@ int main(int argc, char** argv) {
                     for (size_t k = 0; k < 4; ++k)
                         if (!std::isfinite(proj[k].x) || !std::isfinite(proj[k].y)) { ok = false; break; }
                     if (!ok) continue;
+                    // EKF 预测的装甲板四边形(原 HUD 的浅紫“预测框”)
+                    {
+                        HudSnapshot::QuadDraw qd;
+                        for (int k = 0; k < 4; ++k)
+                            qd.q[k] = cv::Point2f((float)proj[k].x, (float)proj[k].y);
+                        hud.model_quads.push_back(qd);
+                    }
                     std::vector<cv::Point2d> cproj;
                     cv::projectPoints(zero, rvec, tvec, Kcv, Dcv, cproj);
                     if (!cproj.empty() && std::isfinite(cproj[0].x) && std::isfinite(cproj[0].y)) {

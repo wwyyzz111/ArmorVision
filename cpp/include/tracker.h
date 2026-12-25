@@ -94,6 +94,7 @@ private:
     int last_armor_id_ = 0;
     double nik_sum_ = 0.0;   // 上一轮累计 NIS(自适应 Q 用)
     int nik_count_ = 0;
+    int match_miss_ = 0;     // 有检测但连续未通过匹配门限的帧数(快速重捕获)
     TrackResult last_result_;
 
     // 内部方法

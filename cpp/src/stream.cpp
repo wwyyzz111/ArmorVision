@@ -217,6 +217,15 @@ static void draw_hud_on(cv::Mat& img, const HudSnapshot& snap, double s) {
         cv::circle(img, cv::Point((int)(d.x * s), (int)(d.y * s)),
                    4, cv::Scalar(255, 140, 205), -1, cv::LINE_8);
     }
+    // EKF 预测的装甲板四边形: 浅紫折线 (与 Python draw_model / 原 HUD 一致)
+    for (const auto& qd : snap.model_quads) {
+        cv::Point p4[4];
+        for (int k = 0; k < 4; ++k)
+            p4[k] = cv::Point((int)(qd.q[k].x * s), (int)(qd.q[k].y * s));
+        const cv::Point* pp[1] = {p4};
+        int npt[1] = {4};
+        cv::polylines(img, pp, npt, 1, true, cv::Scalar(255, 140, 205), 2, cv::LINE_AA);
+    }
     // 字号/行距按缩放系数反比: 640 图上 0.62, 1440 原图上 ~1.4, 视觉占比一致
     const double fsz = 0.62 * (0.444444 / s);   // s=0.444(640) -> 0.62 ; s=1(1440) -> 1.40
     int ybase = (int)(22 * 0.444444 / s);

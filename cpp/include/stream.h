@@ -42,6 +42,8 @@ struct HudSnapshot {
     std::vector<BoxDraw> boxes;
     struct DotDraw { float x = 0, y = 0; };
     std::vector<DotDraw> dots;                 // 装甲板投影点(原图坐标)
+    struct QuadDraw { cv::Point2f q[4]{}; };   // EKF 预测装甲板四边形(原图坐标)
+    std::vector<QuadDraw> model_quads;         // 4 块装甲板的预测框(浅紫折线)
 };
 
 class StreamServer {

@@ -44,6 +44,7 @@ void ArmorTracker::reset() {
     last_armor_id_ = 0;
     nik_sum_ = 0.0;
     nik_count_ = 0;
+    match_miss_ = 0;
 }
 
 Vec3 ArmorTracker::state_position(int id) const {
@@ -577,6 +578,23 @@ const TrackResult* ArmorTracker::update(double timestamp, const std::vector<Dete
             reset();
             return nullptr;
         }
+    }
+
+    // 快速重新捕获: 有检测但连续 N 帧没有任何板通过马氏门限 -> 立刻重置,
+    // 下一帧用当前检测重新初始化(不等 LOST_TIMEOUT 0.3s), 避免状态长时间滞后
+    if (!items.empty()) {
+        if (nik_count_ == 0) {
+            if (++match_miss_ >= MATCH_MISS_RESET_FRAMES) {
+                std::fprintf(stderr, "\n[EKF] 连续 %d 帧检测未匹配, reset tracker (快速重捕获)\n",
+                             match_miss_);
+                reset();
+                return nullptr;
+            }
+        } else {
+            match_miss_ = 0;
+        }
+    } else {
+        match_miss_ = 0;
     }
 
     // 有效角速度 = EKF 角速度与"相邻帧观测角度差分"的加权(tracker 内已用观测 yaw 做过更新,
