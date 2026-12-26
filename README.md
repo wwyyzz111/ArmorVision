@@ -75,11 +75,13 @@ ArmorVision/
 | `cpp/include/common.h`、`cpp/include/tracker.h`、`cpp/src/tracker.cpp` | **快速重捕获**：`MATCH_MISS_RESET_FRAMES = 3`；本帧有检测但没有任何板通过马氏门限，连续 3 帧 → 立即 `reset()`，下一帧用当前检测重新初始化 | 原逻辑要等 `LOST_TIMEOUT_S = 0.3 s` 才复位，高速旋转/目标突跳时状态会滞后一段 |
 | `cpp/src/aim.cpp` | **修正弹道下坠方向**：`aim_pipeline` 里 `target[2] += drop` → `target[2] -= drop`（EKF 系 z 向下为正，下坠要让瞄准点抬高） | Gitee 原实现符号反了：v0>0 时会瞄得更低（3m/v0=25 时约 −1.35°，应为 +1.35°），`test_track.cpp` 的“理论值”也是负的。本分支已修正，并同步改 `test_track.cpp` 期望值 |
 | `cpp/include/aim.h`、`cpp/src/aim.cpp`、`cpp/src/main.cpp`、`cpp/config/params.json` | **新增竖直瞄准偏移 `aim_offset_mm`**（params 当前 0.0 = 关闭；`--aim-offset-mm N` 或 params 可调）：`aim_pipeline` 在预测出瞄准点后 `target[2] -= target_z_offset_m` 把目标坐标抬高几毫米。main.cpp 读 params/CLI 并传入（`cfg.aim_offset_mm * 1e-3`） | 实弹落点比目标偏下时做标定补偿。验证：3m 处 5mm → pitch +0.0954°（理论 atan(0.005/3)=0.0955°）；实车试过 5/20mm，当前关闭。不影响旧调用方（`target_z_offset_m` 默认 0） |
+| `cpp/include/aim.h`、`cpp/src/aim.cpp`、`cpp/src/main.cpp`、`cpp/config/params.json` | **实测距离-落点补偿（`aim_comp_enable` 默认开 / `aim_comp_sign` 默认 +1）**：实测 0.6/1.2/1.8/2.4/3.0/3.6m → 落点相对装甲中心水平面高度 6.85/4.65/2.50/1.35/0.00/-4.00 cm（正=偏高）；三次拟合 `f(d) = -0.733025d³ + 4.330357d² - 10.459325d + 11.85` [cm]（R²=0.994），瞄准点抬高 `-f(d)`（近处压低、远处抬高）；区间外按端点斜率线性外推 | 炮口正对装甲、`v0=0`、`aim_offset=0` 时实测。板上验证：3m 处开启后 pitch +0.0661°（理论 +0.0662°，f(3m)=-0.346cm）。数据是炮口→装甲板距离；代码按 EKF 原点(相机/云台)→目标水平距离查表（相差枪口前伸量，待标定）。关闭：`--no-aim-comp` 或 params `aim_comp_enable: 0`；符号理解相反改 `aim_comp_sign: -1` |
 
 实机注意（踩过的坑）：
 - 编译必须 `-DHAVE_MVS_SDK=ON`（该选项默认 OFF → 编出无海康相机支持的版本，运行时报 “OpenCV 打开相机失败(无 MVS SDK)”）
 - 运行要 `--port /dev/ttyTHS0`（`params.json` 默认 `serial_port` 是 `/dev/ttyCH9344USB0`）
-- `aim_offset_mm`（当前 0.0 = 关闭）：瞄准点竖直抬高几毫米，实弹落点偏低时微调；改 `params.json` 或加 `--aim-offset-mm <mm>` 重启生效
+- `aim_offset_mm`（当前 0.0 = 关闭）：手动瞄准点竖直抬高几毫米（正=抬高）；改 `params.json` 或加 `--aim-offset-mm <mm>` 重启生效
+- `aim_comp_enable` / `aim_comp_sign`（当前 1 / 1）：实测距离-落点曲线（见上表）。**这条曲线是在弹道补偿关闭（v0=0）时测的**，不要把 `--v0 18.01` 一起开（会重复补偿）；关闭用 `--no-aim-comp` 或 `aim_comp_enable: 0`
 - `bullet_v0_mps` 默认 **0**：弹丸飞行时间/重力/阻力补偿关闭，只有「帧龄 + `latency_ms`(默认 10ms)」的锚点圆弧外推生效。要完整弹道补偿加 `--v0 <实际初速>`
   - 本机实测初速 **18.01 m/s**；枪口离地约 **350 mm**，与相机/云台原点近似同高 → 不需要额外竖直偏移，PnP 测得的相对高度 + 下坠修正即可。**当前 systemd 未加 `--v0`（弹道补偿关闭）**；要开加 `--v0 18.01`（纯重力；空气阻力 `--drag-k` 待标定）。注意开之前确认 aim.cpp 的下坠符号修复已生效
 - `camera_fps` 参数默认仍是 30，但本分支在 Jetson 上以 `--fps 120 --exposure 10000` 运行（见「开机自启动」）；旧 USB 线在 40/60fps 会触发 USB3 reset，换线后才放开
