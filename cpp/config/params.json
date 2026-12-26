@@ -19,7 +19,7 @@
   "enable_hud": 1,
   "bullet_v0_mps": 0,
   "latency_ms": 10,
-  "predict_lead_scale": 0.7,
+  "predict_lead_scale": 1.0,
   "mcu_latency_ms": 5.0,
   "drag_k": 0,
   "target_lost_s": 0.25,

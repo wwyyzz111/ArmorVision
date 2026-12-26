@@ -76,13 +76,13 @@ ArmorVision/
 | `cpp/src/aim.cpp` | **修正弹道下坠方向**：`aim_pipeline` 里 `target[2] += drop` → `target[2] -= drop`（EKF 系 z 向下为正，下坠要让瞄准点抬高） | Gitee 原实现符号反了：v0>0 时会瞄得更低（3m/v0=25 时约 −1.35°，应为 +1.35°），`test_track.cpp` 的“理论值”也是负的。本分支已修正，并同步改 `test_track.cpp` 期望值 |
 | `cpp/include/aim.h`、`cpp/src/aim.cpp`、`cpp/src/main.cpp`、`cpp/config/params.json` | **新增竖直瞄准偏移 `aim_offset_mm`**（params 当前 0.0 = 关闭；`--aim-offset-mm N` 或 params 可调）：`aim_pipeline` 在预测出瞄准点后 `target[2] -= target_z_offset_m` 把目标坐标抬高几毫米。main.cpp 读 params/CLI 并传入（`cfg.aim_offset_mm * 1e-3`） | 实弹落点比目标偏下时做标定补偿。验证：3m 处 5mm → pitch +0.0954°（理论 atan(0.005/3)=0.0955°）；实车试过 5/20mm，当前关闭。不影响旧调用方（`target_z_offset_m` 默认 0） |
 | `cpp/include/aim.h`、`cpp/src/aim.cpp`、`cpp/src/main.cpp`、`cpp/config/params.json` | **实测距离-落点补偿（`aim_comp_enable` 默认开 / `aim_comp_sign` 默认 +1 / `aim_comp_range_offset_m` 默认 0.645）**：炮口正对装甲、`v0=0` 时实测原始落点高度：0.6/1.2/1.8/2.4/3.0/3.6/5.4 m → 6.85/4.65/2.50/1.35/0.00/-4.00/-29.10 cm（正=偏高；5.4m 点由两轮补偿残差 -6.2/+6.7cm 在“代码距离=炮口距离+0.645m”下自洽反推）；三次拟合 `f(d) = -0.587846d³ + 3.445549d² - 8.920099d + 11.146265` [cm]（R²=0.9995，最大残差 0.48cm），瞄准点抬高 `-f(d)`；区间外按端点斜率线性外推（<0.6: -5.42cm/m，>5.4: -23.13cm/m）；查表距离 = EKF原点到目标距离 − 枪口前伸量(0.645m) | **之前补偿“失效/乱跳”的原因**：拟合表按“炮口→装甲板”距离建，代码却按 EKF 原点距离（多约 0.645m）查表，导致一直过补偿、5.4m 两次残差互相矛盾。加入 `aim_comp_range_offset_m=0.645` 后查表距离对齐；板上验证：offset=0 时 3m pitch 增量 +0.0908°、offset=0.645 时 −0.2999°（与公式一致）。关闭：`--no-aim-comp` / `aim_comp_enable: 0`；符号相反改 `aim_comp_sign: -1` |
-| `cpp/src/main.cpp`、`cpp/config/params.json` | **预测超前量缩放 `predict_lead_scale`**（当前 0.7；`--predict-lead-scale S` 可调）：`latency_s = (帧龄 + latency_ms) × S` 传给 `aim_pipeline`（飞行时间不缩放）；启动时打印 `[AIM] latency_ms=… predict_lead_scale=… v0=… aim_comp=… sign=… aim_offset_mm=…` | 目标运动预测超前过大/过头时压低（当前 0.7：有效超前 ~24~28ms → ~17~20ms）；S=0 等价于不超前，S=1 恢复原值 |
+| `cpp/src/main.cpp`、`cpp/config/params.json` | **预测超前量缩放 `predict_lead_scale`**（当前 1.0；`--predict-lead-scale S` 可调）：`latency_s = (帧龄 + latency_ms) × S` 传给 `aim_pipeline`（飞行时间不缩放）；启动时打印 `[AIM] latency_ms=… predict_lead_scale=… v0=… aim_comp=… sign=… aim_offset_mm=…` | 目标运动预测超前过大/过头时压低（当前 1.0：有效超前 ~24~28ms（再+mcu 5ms））；S=0 等价于不超前，S=1 恢复原值 |
 
 实机注意（踩过的坑）：
 - 编译必须 `-DHAVE_MVS_SDK=ON`（该选项默认 OFF → 编出无海康相机支持的版本，运行时报 “OpenCV 打开相机失败(无 MVS SDK)”）
 - 运行要 `--port /dev/ttyTHS0`（`params.json` 默认 `serial_port` 是 `/dev/ttyCH9344USB0`）
 - `aim_offset_mm`（当前 0.0 = 关闭）：手动瞄准点竖直抬高几毫米（正=抬高）；改 `params.json` 或加 `--aim-offset-mm <mm>` 重启生效
-- `predict_lead_scale`（当前 0.7）：预测提前量缩放，只缩放 `(帧龄 + latency_ms)`；改 `params.json` 或加 `--predict-lead-scale <S>` 重启生效
+- `predict_lead_scale`（当前 1.0）：预测提前量缩放，只缩放 `(帧龄 + latency_ms)`；改 `params.json` 或加 `--predict-lead-scale <S>` 重启生效
 - `mcu_latency_ms`（当前 5.0）：串口/单片机接收处理延迟(ms)。在缩放后的超前量上**额外叠加**（不受 `predict_lead_scale` 缩放）：`latency_s = (帧龄 + latency_ms) × predict_lead_scale + mcu_latency_ms`；CLI `--mcu-latency-ms` 可调，启动日志 `[AIM]` 会打印
 - `aim_comp_enable` / `aim_comp_sign`（当前 1 / 1）：实测距离-落点曲线（见上表）。**这条曲线是在弹道补偿关闭（v0=0）时测的**，不要把 `--v0 18.01` 一起开（会重复补偿）；关闭用 `--no-aim-comp` 或 `aim_comp_enable: 0`
 - `aim_comp_range_offset_m`（当前 0.645）：炮口前伸量。查表用 `EKF 原点→目标距离 − 该值` = 炮口→装甲板距离；设 0 时直接按 EKF 距离查表（曲线在更远约 0.645m 处取值，远距离补偿更大）；如果你们的距离本来就是从相机/云台原点量的，把它设 0
