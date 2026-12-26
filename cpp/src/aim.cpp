@@ -141,7 +141,8 @@ bool aim_pipeline(const TrackResult& track, const ArmorTracker& tracker,
                   double latency_s, double v0_mps, double gravity_mps2,
                   double drag_k, double target_dt_floor_s,
                   double& yaw_delta, double& pitch_delta,
-                  double& fly_time_used, double& range_m) {
+                  double& fly_time_used, double& range_m,
+                  double target_z_offset_m) {
     yaw_delta = pitch_delta = fly_time_used = 0.0;
     range_m = 0.0;
     const double lat = std::max(0.0, latency_s);
@@ -180,6 +181,9 @@ bool aim_pipeline(const TrackResult& track, const ArmorTracker& tracker,
         range_m = std::hypot(target[0], target[1]);
     }
     fly_time_used = fly;
+
+    // 实弹落点偏低时的竖直修正: 把瞄准点额外抬高 target_z_offset_m (EKF 系 z 向下为正 -> 减小 z)
+    if (target_z_offset_m != 0.0) target[2] -= target_z_offset_m;
 
     if (!std::isfinite(target[0]) || !std::isfinite(target[1]) || !std::isfinite(target[2]))
         return false;

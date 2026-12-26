@@ -81,6 +81,7 @@ struct AppConfig {
     double latency_ms = 10.0;      // 除帧龄外的固定处理延迟(检测→下发)估计
     double drag_k = 0.0;           // 空气阻力系数(1/m), >0 时启用阻力下坠模型(>5m 建议 ~0.02)
     double target_lost_s = 0.25;   // 连续无观测超过该时间则停止开火(裁决器保持)
+    double aim_offset_mm = 0.0;    // 瞄准点竖直抬高(毫米): 实弹落点偏低时标定用
 };
 
 // 极简 JSON 读取(避免引入 jsoncpp 依赖，仅解析本工程需要的字段)
@@ -263,6 +264,8 @@ int main(int argc, char** argv) {
             if (v >= 0) cfg.drag_k = v;
             v = json_get_number(pj, "target_lost_s", -1);
             if (v > 0) cfg.target_lost_s = v;
+            v = json_get_number(pj, "aim_offset_mm", -1);
+            if (v >= 0) cfg.aim_offset_mm = v;
         }
     }
 
@@ -290,6 +293,7 @@ int main(int argc, char** argv) {
         else if (a == "--v0" && i + 1 < argc) cfg.bullet_v0_mps = std::atof(argv[++i]);
         else if (a == "--latency-ms" && i + 1 < argc) cfg.latency_ms = std::atof(argv[++i]);
         else if (a == "--drag-k" && i + 1 < argc) cfg.drag_k = std::atof(argv[++i]);
+        else if (a == "--aim-offset-mm" && i + 1 < argc) cfg.aim_offset_mm = std::atof(argv[++i]);
     }
 
     // 1. 加载内参
@@ -760,7 +764,8 @@ int main(int argc, char** argv) {
             const double latency_s = frame_age + cfg.latency_ms * 1e-3;
             if (aim_pipeline(*track, tracker, latest_quat, latency_s, cfg.bullet_v0_mps,
                              cfg.gravity_mps2, cfg.drag_k, 0.0,
-                             yaw_delta, pitch_delta, fly_used, range_used)) {
+                             yaw_delta, pitch_delta, fly_used, range_used,
+                             cfg.aim_offset_mm * 1e-3)) {
                 Aim aim = aim_for_hud;
                 // 丢目标保护: EKF 里 last_measurement_timestamp 是"最后一次有观测"的帧时刻,
                 // 它距该帧的时间超过 target_lost_s 就不再允许开火(跟踪器本身 LOST_TIMEOUT_S

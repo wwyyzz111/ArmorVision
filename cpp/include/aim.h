@@ -50,7 +50,8 @@ bool aim_pipeline(const TrackResult& track, const ArmorTracker& tracker,
                   double latency_s, double v0_mps, double gravity_mps2,
                   double drag_k, double target_dt_floor_s,
                   double& yaw_delta, double& pitch_delta,
-                  double& fly_time_used, double& range_m);
+                  double& fly_time_used, double& range_m,
+                  double target_z_offset_m = 0.0);   // 瞄准点额外抬高(米): 实弹落点偏低时用
 // 兼容旧接口(只补帧龄/处理延迟 + 可选弹道), 内部转调 aim_pipeline
 bool angle_delta_from_imu_reference_predict(const TrackResult& track,
                                             const ArmorTracker* tracker,
