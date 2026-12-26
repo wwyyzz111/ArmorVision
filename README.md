@@ -73,18 +73,20 @@ ArmorVision/
 | `cpp/include/stream.h`、`cpp/src/stream.cpp` | `HudSnapshot::QuadDraw` + `model_quads`；编码线程画浅紫 EKF 预测四边形 | Gitee 把 HUD 挪到编码线程后只保留了检测框/中心点，丢了原「整车四板预测框」；补回来 |
 | `cpp/src/main.cpp` | ① 生成 `hud.model_quads`；② **只画 matched 板**（`if (p != track->matched_id) continue;`）；③ 加 `[TRK]` 调试打印（每 30 帧一行 `state vs det`，诊断用，可删） | 4 板 90°/R=0.30 的模型与这台车（侧板在臂上、角度斜）不符时，其余 3 块预测框会“飘”→ 只保留当前匹配/观测板（方案 A）；`[TRK]` 用于对比 EKF 状态与当前检测 |
 | `cpp/include/common.h`、`cpp/include/tracker.h`、`cpp/src/tracker.cpp` | **快速重捕获**：`MATCH_MISS_RESET_FRAMES = 3`；本帧有检测但没有任何板通过马氏门限，连续 3 帧 → 立即 `reset()`，下一帧用当前检测重新初始化 | 原逻辑要等 `LOST_TIMEOUT_S = 0.3 s` 才复位，高速旋转/目标突跳时状态会滞后一段 |
+| `cpp/src/aim.cpp` | **修正弹道下坠方向**：`aim_pipeline` 里 `target[2] += drop` → `target[2] -= drop`（EKF 系 z 向下为正，下坠要让瞄准点抬高） | Gitee 原实现符号反了：v0>0 时会瞄得更低（3m/v0=25 时约 −1.35°，应为 +1.35°），`test_track.cpp` 的“理论值”也是负的。本分支已修正，并同步改 `test_track.cpp` 期望值 |
 
 实机注意（踩过的坑）：
 - 编译必须 `-DHAVE_MVS_SDK=ON`（该选项默认 OFF → 编出无海康相机支持的版本，运行时报 “OpenCV 打开相机失败(无 MVS SDK)”）
 - 运行要 `--port /dev/ttyTHS0`（`params.json` 默认 `serial_port` 是 `/dev/ttyCH9344USB0`）
 - `bullet_v0_mps` 默认 **0**：弹丸飞行时间/重力/阻力补偿关闭，只有「帧龄 + `latency_ms`(默认 10ms)」的锚点圆弧外推生效。要完整弹道补偿加 `--v0 <实际初速>`
-- `camera_fps` 参数默认仍是 30，但本分支在 Jetson 上以 `--fps 90` 运行（见「开机自启动」）；旧 USB 线在 40/60fps 会触发 USB3 reset，换线后才放开
+  - 本机实测初速 **18.01 m/s**；枪口离地约 **350 mm**，与相机/云台原点近似同高 → 不需要额外竖直偏移，PnP 测得的相对高度 + 下坠修正即可。systemd 启动已加 `--v0 18.01`（纯重力；空气阻力 `--drag-k` 待标定）
+- `camera_fps` 参数默认仍是 30，但本分支在 Jetson 上以 `--fps 120 --exposure 10000 --v0 18.01` 运行（见「开机自启动」）；旧 USB 线在 40/60fps 会触发 USB3 reset，换线后才放开
 - 本分支根目录**没有 `main.py`**（Gitee 源仓库的 Python 拷贝在 `src/main.py`，与 C++ 不同步）；上板以 C++ 为准
 - `[TRK]` 调试行：`cpp/src/main.cpp` 搜索 `[TRK]` 可整段删除
 
 ## 管线概览
 
-1. **取流**：海康 MV-CS016-10UC，1440×1080 BayerRG8，`target_fps` 参数默认 30（限速防 USB3 endpoint halt / device reset）；**本分支在 Jetson 上以 `--fps 90` 运行**（换新 USB3 线后；曝光 11000 us → 曝光本身也把帧率上限卡在 ~90fps），手动曝光/增益/Gamma、手动白平衡
+1. **取流**：海康 MV-CS016-10UC，1440×1080 BayerRG8，`target_fps` 参数默认 30（限速防 USB3 endpoint halt / device reset）；**本分支在 Jetson 上以 `--fps 120 --exposure 10000` 运行**（约 98fps；换新 USB3 线后；曝光 10ms → 上限 ~100fps），`--v0 18.01` 开弹道补偿，手动曝光/增益/Gamma、手动白平衡
 2. **检测**：YOLO11n-pose（4 个角点 + 类别），TensorRT FP16，letterbox 640/768
 3. **角点细化**：`refine_corners` —— 4 种二值化（adaptive/otsu_inv/otsu/canny）→ 轮廓 → minAreaRect → 面积/位移/边长代价筛选，通过则用细化四边形
 4. **PnP**：解装甲板位姿 & 外法线 yaw，带重投影误差
@@ -240,7 +242,7 @@ trtexec --onnx=best_640.onnx --fp16 --memPoolSize=workspace:1024MiB --saveEngine
 ### 2026-12 调优后（链路性能优化）
 
 > **两条真机约束**：① 曝光保持 **11000 us** 不砍（降曝光伤识别）；② 相机帧率锁 **30 fps** 不开（不锁会 USB3 溢出触发 `tegra-xusb` endpoint halt / device reset）。
-> 实测放宽这两项只多 1~2 fps，属于换识别效果换帧率的错误方向——**已撤回**。（这是 Gitee main 的结论；**本分支在换新 USB3 线后改为 `--fps 90` 运行**，曝光仍 11000 us，实测 ~89.5fps，见下「本分支在 Orin Nano 上的实测」。）帧率余量全部来自下列计算链路优化。
+> 实测放宽这两项只多 1~2 fps，属于换识别效果换帧率的错误方向——**已撤回**。（这是 Gitee main 的结论；**本分支当前运行参数是 `--fps 120 --exposure 10000 --v0 18.01`**，实测 ~98fps，见下「本分支在 Orin Nano 上的实测」。）帧率余量全部来自下列计算链路优化。
 
 调优点（C++ 主程序，Python 版未改）：
 - 预处理改 OpenCV 整型快速路径（resize → copyTo 画布 → cvtColor → convertTo 1/255 → 逐行去交织成 CHW），去掉逐像素 float 循环与每帧新建 Mat
@@ -251,7 +253,7 @@ trtexec --onnx=best_640.onnx --fp16 --memPoolSize=workspace:1024MiB --saveEngine
 - 取流独立线程（双缓冲 latest-frame），主线程检测；推流无客户端不编码、默认 640/quality 60、每 3 帧一次；HUD 可按需关（**本分支 `params.json` 设 `enable_hud=1`**，画面上会叠加文字 + matched 板的预测框）
 - 串口 poll 复用缓冲 + `memchr`；`camera.read` 零拷贝（取流线程 clone 一次）
 - CMake 去掉 `-ffast-math`（`std::isfinite` 不能被优化掉）
-- **TensorRT 异步流水（2026-12 新增）**：`detector.submit()` 提交一帧后不等 GPU，主循环立刻用上一轮已收回的检测框跑 refine/PnP/EKF/瞄准，GPU 推理与 CPU 链路重叠；`collect_ready()` 用 `cudaStreamQuery` 非阻塞取结果（`detect()` 保留为同步包装）。**不动曝光 11000 us、不动 30 fps 帧率锁**——所以 fps 上限仍是 30（追不上 Intel OpenVINO 方案的 60，那是 x86 强单核 + 不锁帧相机），收益是单帧耗时从 `推理+CPU` 压到 `≈max(推理, CPU)`、不丢帧、帧龄变小（本分支以 `--fps 90` 运行，此时 GPU 侧 `det` 墙钟 ≈11.2ms 是限制项）
+- **TensorRT 异步流水（2026-12 新增）**：`detector.submit()` 提交一帧后不等 GPU，主循环立刻用上一轮已收回的检测框跑 refine/PnP/EKF/瞄准，GPU 推理与 CPU 链路重叠；`collect_ready()` 用 `cudaStreamQuery` 非阻塞取结果（`detect()` 保留为同步包装）。**不动曝光 11000 us、不动 30 fps 帧率锁**——所以 fps 上限仍是 30（追不上 Intel OpenVINO 方案的 60，那是 x86 强单核 + 不锁帧相机），收益是单帧耗时从 `推理+CPU` 压到 `≈max(推理, CPU)`、不丢帧、帧龄变小（本分支以 `--fps 120 --exposure 10000` 运行，约 98fps，GPU 侧 `det` 墙钟 ≈10.2ms 是限制项）
 - **GPU 预处理（2026-12 新增）**：`cpp/src/preprocess.cu` 用一次 CUDA kernel 完成 letterbox 双线性 + BGR→RGB + /255 + CHW（`Config.preprocess_gpu` 默认开，`--cpu-preprocess` 回退）。CPU 预处理（6~10ms）搬 GPU 后 CPU 只剩 memcpy 命令 + kernel launch；HUD 默认关（**本分支已改为 `enable_hud=1` 打开**）、`[FPS]` 日志新增 `cam=`（相机实际送帧）与 `loop`（单帧墙钟）。真机一键验证：`bash cpp/scripts/bench_jetson.sh`
 
 实测（M5 单核等价参考；Jetson NX 上 PnP≈0.5-0.8ms、refine≈4ms 级别）：refine 7/7 帧与 Python 逐像素一致（maxdiff 0.000px），PnP 7/7 有效解。
@@ -265,9 +267,10 @@ trtexec --onnx=best_640.onnx --fp16 --memPoolSize=workspace:1024MiB --saveEngine
 | `--fps 90`，有目标（1~2 块板） | **89.2~89.6**（cam≈89.4） | 6.4~7.8 ms | 11.2 ms | 2.4~3.3 ms | 0.3~0.6 ms | 0.1/0.1 ms |
 | `--fps 90`，无目标 | 89.4~89.9 | 3~4.4 ms | 11.2 ms | 0 | 0 | 0 |
 | `--fps 60`，有目标 | 57.7~59.3 | 6.4~7.5 ms | 11.2 ms | 2.5~3.7 ms | 0.3~0.5 ms | 0.1/0.1 ms |
+| `--fps 120 --exposure 10000`，无目标 | 97.8~98.0（cam≈98） | 3.2~3.8 ms | 10.2 ms | 0 | 0 | 0 |
 
 - `det` 是「submit→collect」的墙钟（含与 CPU 段的重叠），不是纯推理；纯 GPU compute：768 引擎 ≈ 9.57 ms、640 ≈ 7.13 ms（trtexec）
-- 曝光 11000 us 时帧率上限 ≈ 1/0.011 ≈ 90.9 fps，`--fps 90` 已基本顶到曝光上限
+- 曝光 11000 us 时帧率上限 ≈ 1/0.011 ≈ 90.9 fps；当前部署用 `--exposure 10000`（上限 ≈100fps，实测 98fps）
 - 90/60fps 连续跑时新 USB3 线仍有偶发 `reset SuperSpeed`（程序能继续跑）；旧线 40/60fps 约 1 分钟 reset
 
 ## 开机自启动（systemd）
@@ -287,7 +290,7 @@ WorkingDirectory=/home/jyu/ArmorVision_gitee
 Environment=MVCAM_COMMON_RUNENV=/opt/MVS/lib
 Environment=LD_LIBRARY_PATH=/opt/MVS/lib/aarch64:/opt/MVS/lib
 ExecStartPre=/bin/sleep 15
-ExecStart=/home/jyu/ArmorVision_gitee/cpp/build/bin/armor_vision --port /dev/ttyTHS0 --baud 921600 --stream 8080 --engine best_cpp_768.engine --fps 90
+ExecStart=/home/jyu/ArmorVision_gitee/cpp/build/bin/armor_vision --port /dev/ttyTHS0 --baud 921600 --stream 8080 --engine best_cpp_768.engine --fps 120 --exposure 10000 --v0 18.01
 Restart=always
 RestartSec=5
 StandardOutput=append:/tmp/gitee_auto.log

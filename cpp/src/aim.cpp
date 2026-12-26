@@ -164,7 +164,9 @@ bool aim_pipeline(const TrackResult& track, const ArmorTracker& tracker,
             target = tracker.predict_anchor_plate(lat + fly);
             double horiz = std::hypot(target[0], target[1]);
             double drop = ballistic_drop(horiz, fly, v0_mps, gravity_mps2, drag_k);
-            target[2] += drop;                       // EKF 系 z 向下为正: 目标落点在理论线上再往下
+            // EKF 系 z 向下为正; 子弹会下坠 drop -> 要命中目标, 瞄准点必须抬高 drop,
+            // 即 z(向下) 减去 drop。 (Gitee 原实现写成 += drop, 会瞄得更低, 已修正)
+            target[2] -= drop;
             double t_new = std::sqrt(horiz * horiz + drop * drop) / v0_mps;
             t_new = std::max(t_new, dt_floor);
             if (std::abs(t_new - fly) < 1e-4) { fly = t_new; break; }

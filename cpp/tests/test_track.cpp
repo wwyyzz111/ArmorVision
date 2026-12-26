@@ -96,7 +96,7 @@ int main() {
         // 帧龄=0
         bool ok = aim_pipeline(*r, tr, q, 0.0, v0, g, 0.0, 0.0, yd, pd, fly, rng);
         double exp_fly = std::sqrt(3.0 * 3.0 + 0.5 * 0.5 * g * g * std::pow(3.0 / v0, 4)) / v0;
-        double exp_pitch = -std::atan2(0.5 * g * exp_fly * exp_fly, 3.0) * RAD2DEG;
+        double exp_pitch = std::atan2(0.5 * g * exp_fly * exp_fly, 3.0) * RAD2DEG;  // 抬头为正
         std::printf("v0=25 纯重力: ok=%d fly=%.4fs 理论%.4fs  pitch=%.4f° 理论%.4f°  range=%.3fm\n",
                     ok, fly, exp_fly, pd * RAD2DEG, exp_pitch, rng);
         // 带阻力: 下坠 > 纯重力
