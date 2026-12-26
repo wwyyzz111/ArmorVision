@@ -51,7 +51,9 @@ bool aim_pipeline(const TrackResult& track, const ArmorTracker& tracker,
                   double drag_k, double target_dt_floor_s,
                   double& yaw_delta, double& pitch_delta,
                   double& fly_time_used, double& range_m,
-                  double target_z_offset_m = 0.0);   // 瞄准点额外抬高(米): 实弹落点偏低时用
+                  double target_z_offset_m = 0.0,   // 瞄准点额外抬高(米): 实弹落点偏低时手动微调
+                  bool aim_comp_enable = false,     // 是否启用按距离查表的实测落点补偿
+                  double aim_comp_sign = 1.0);      // 实测数据符号: +1=数据里正=落点偏高(需要压低瞄准)
 // 兼容旧接口(只补帧龄/处理延迟 + 可选弹道), 内部转调 aim_pipeline
 bool angle_delta_from_imu_reference_predict(const TrackResult& track,
                                             const ArmorTracker* tracker,

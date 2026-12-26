@@ -136,13 +136,38 @@ static double ballistic_drop(double horiz_m, double fly_s, double v0_mps,
     return dy;
 }
 
+// ============================================================================
+//  实测落点高度(炮口正对装甲、无弹道补偿时)与目标距离的拟合:
+//    数据 (距离 m -> 落点相对装甲板中心水平面的高度 cm, 正=偏高):
+//      0.6 -> 6.85, 1.2 -> 4.65, 1.8 -> 2.50, 2.4 -> 1.35, 3.0 -> 0.00, 3.6 -> -4.00
+//    三次最小二乘拟合 (R^2 = 0.994, 最大残差 0.38cm):
+//      f(d) = -0.733025 d^3 + 4.330357 d^2 - 10.459325 d + 11.85   [cm]
+//    区间外按端点斜率线性外推(避免三次多项式远处的病态外推)。
+//  返回值: 把瞄准点抬高多少米 (正=抬高)。落点偏高(f>0) -> 需要压低 -> 返回负值。
+// ============================================================================
+static double aim_height_compensation_m(double d_m) {
+    const double d_lo = 0.6, d_hi = 3.6;
+    auto f = [](double d) {
+        return ((-0.733025 * d + 4.330357) * d - 10.459325) * d + 11.85;
+    };
+    auto fp = [](double d) {
+        return (-2.199075 * d + 8.660714) * d - 10.459325;
+    };
+    const double d = std::max(0.05, d_m);
+    double f_cm;
+    if (d < d_lo)      f_cm = f(d_lo) + fp(d_lo) * (d - d_lo);
+    else if (d > d_hi) f_cm = f(d_hi) + fp(d_hi) * (d - d_hi);
+    else               f_cm = f(d);
+    return -f_cm * 0.01;   // cm -> m, 且转成“抬高为正”
+}
+
 bool aim_pipeline(const TrackResult& track, const ArmorTracker& tracker,
                   const std::array<double, 4>& quat,
                   double latency_s, double v0_mps, double gravity_mps2,
                   double drag_k, double target_dt_floor_s,
                   double& yaw_delta, double& pitch_delta,
                   double& fly_time_used, double& range_m,
-                  double target_z_offset_m) {
+                  double target_z_offset_m, bool aim_comp_enable, double aim_comp_sign) {
     yaw_delta = pitch_delta = fly_time_used = 0.0;
     range_m = 0.0;
     const double lat = std::max(0.0, latency_s);
@@ -182,8 +207,14 @@ bool aim_pipeline(const TrackResult& track, const ArmorTracker& tracker,
     }
     fly_time_used = fly;
 
-    // 实弹落点偏低时的竖直修正: 把瞄准点额外抬高 target_z_offset_m (EKF 系 z 向下为正 -> 减小 z)
-    if (target_z_offset_m != 0.0) target[2] -= target_z_offset_m;
+    // 竖直修正: 手动偏置(正=抬高) + 实测距离查表补偿(aim_comp_*).
+    // EKF 系 z 向下为正 -> 抬高 = 减小 z.
+    double comp_up_m = 0.0;
+    if (aim_comp_enable) {
+        const double d_horiz = std::hypot(target[0], target[1]);
+        comp_up_m = aim_comp_sign * aim_height_compensation_m(d_horiz);
+    }
+    if (target_z_offset_m != 0.0 || comp_up_m != 0.0) target[2] -= (target_z_offset_m + comp_up_m);
 
     if (!std::isfinite(target[0]) || !std::isfinite(target[1]) || !std::isfinite(target[2]))
         return false;
