@@ -19,7 +19,7 @@
   "enable_hud": 1,
   "bullet_v0_mps": 0,
   "latency_ms": 10,
-  "predict_lead_scale": 0.5,
+  "predict_lead_scale": 0.7,
   "drag_k": 0,
   "target_lost_s": 0.25,
   "aim_offset_mm": 0.0,
