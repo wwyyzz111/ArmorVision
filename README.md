@@ -85,7 +85,7 @@ ArmorVision/
 - `predict_lead_scale`（当前 0.7）：预测提前量缩放，只缩放 `(帧龄 + latency_ms)`；改 `params.json` 或加 `--predict-lead-scale <S>` 重启生效
 - `mcu_latency_ms`（当前 5.0）：串口/单片机接收处理延迟(ms)。在缩放后的超前量上**额外叠加**（不受 `predict_lead_scale` 缩放）：`latency_s = (帧龄 + latency_ms) × predict_lead_scale + mcu_latency_ms`；CLI `--mcu-latency-ms` 可调，启动日志 `[AIM]` 会打印
 - `aim_comp_enable` / `aim_comp_sign`（当前 1 / 1）：实测距离-落点曲线（见上表）。**这条曲线是在弹道补偿关闭（v0=0）时测的**，不要把 `--v0 18.01` 一起开（会重复补偿）；关闭用 `--no-aim-comp` 或 `aim_comp_enable: 0`
-- `aim_comp_range_offset_m`（**当前 0.0 = 不用距离偏移**；设计默认/反推值 0.645）：炮口前伸量。查表用 `EKF 原点→目标距离 − 该值` = 炮口→装甲板距离。设为 0 时直接按 EKF 距离查表（补偿曲线会在更远约 0.645m 处取值，远距离补偿量更大）；若你们的距离本来就是从相机/云台原点量的，就是 0
+- `aim_comp_range_offset_m`（当前 0.645）：炮口前伸量。查表用 `EKF 原点→目标距离 − 该值` = 炮口→装甲板距离；设 0 时直接按 EKF 距离查表（曲线在更远约 0.645m 处取值，远距离补偿更大）；如果你们的距离本来就是从相机/云台原点量的，把它设 0
 - `bullet_v0_mps` 默认 **0**：弹丸飞行时间/重力/阻力补偿关闭，只有「帧龄 + `latency_ms`(默认 10ms)」的锚点圆弧外推生效。要完整弹道补偿加 `--v0 <实际初速>`
   - 本机实测初速 **18.01 m/s**；枪口离地约 **350 mm**，与相机/云台原点近似同高 → 不需要额外竖直偏移，PnP 测得的相对高度 + 下坠修正即可。**当前 systemd 未加 `--v0`（弹道补偿关闭）**；要开加 `--v0 18.01`（纯重力；空气阻力 `--drag-k` 待标定）。注意开之前确认 aim.cpp 的下坠符号修复已生效
 - `camera_fps` 参数默认仍是 30，但本分支在 Jetson 上以 `--fps 120 --exposure 10000` 运行（见「开机自启动」）；旧 USB 线在 40/60fps 会触发 USB3 reset，换线后才放开
