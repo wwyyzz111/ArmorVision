@@ -85,6 +85,7 @@ struct AppConfig {
     bool aim_comp_enable = true;   // 实测距离-落点补偿(aim.cpp 里的三次拟合)
     double aim_comp_sign = 1.0;    // +1: 实测数据里正=落点偏高(补偿为压低瞄准); -1 则相反
     double predict_lead_scale = 1.0;  // 预测提前量缩放: 传给 aim_pipeline 的 (帧龄 + latency_ms) 乘该系数
+    double aim_comp_range_offset_m = 0.0;  // 炮口前伸量: EKF距离 - 此值 = 炮口→装甲板距离(用于查拟合表)
 };
 
 // 极简 JSON 读取(避免引入 jsoncpp 依赖，仅解析本工程需要的字段)
@@ -275,6 +276,8 @@ int main(int argc, char** argv) {
             if (v != 0) cfg.aim_comp_sign = (v > 0) ? 1.0 : -1.0;
             v = json_get_number(pj, "predict_lead_scale", -1);
             if (v >= 0) cfg.predict_lead_scale = v;
+            v = json_get_number(pj, "aim_comp_range_offset_m", -1);
+            if (v >= 0) cfg.aim_comp_range_offset_m = v;
         }
     }
 
@@ -306,11 +309,13 @@ int main(int argc, char** argv) {
         else if (a == "--no-aim-comp") cfg.aim_comp_enable = false;
         else if (a == "--aim-comp-sign" && i + 1 < argc) cfg.aim_comp_sign = (std::atoi(argv[++i]) >= 0) ? 1.0 : -1.0;
         else if (a == "--predict-lead-scale" && i + 1 < argc) cfg.predict_lead_scale = std::atof(argv[++i]);
+        else if (a == "--aim-comp-range-offset" && i + 1 < argc) cfg.aim_comp_range_offset_m = std::atof(argv[++i]);
     }
 
-    std::fprintf(stderr, "[AIM] latency_ms=%.1f predict_lead_scale=%.2f v0=%.2f aim_comp=%d sign=%.0f aim_offset_mm=%.1f\n",
+    std::fprintf(stderr, "[AIM] latency_ms=%.1f predict_lead_scale=%.2f v0=%.2f aim_comp=%d sign=%.0f aim_offset_mm=%.1f range_offset=%.3fm\n",
                  cfg.latency_ms, cfg.predict_lead_scale, cfg.bullet_v0_mps,
-                 cfg.aim_comp_enable ? 1 : 0, cfg.aim_comp_sign, cfg.aim_offset_mm);
+                 cfg.aim_comp_enable ? 1 : 0, cfg.aim_comp_sign, cfg.aim_offset_mm,
+                 cfg.aim_comp_range_offset_m);
 
     // 1. 加载内参
     Mat3 K;
@@ -782,7 +787,8 @@ int main(int argc, char** argv) {
             if (aim_pipeline(*track, tracker, latest_quat, latency_s, cfg.bullet_v0_mps,
                              cfg.gravity_mps2, cfg.drag_k, 0.0,
                              yaw_delta, pitch_delta, fly_used, range_used,
-                             cfg.aim_offset_mm * 1e-3, cfg.aim_comp_enable, cfg.aim_comp_sign)) {
+                             cfg.aim_offset_mm * 1e-3, cfg.aim_comp_enable, cfg.aim_comp_sign,
+                             cfg.aim_comp_range_offset_m)) {
                 Aim aim = aim_for_hud;
                 // 丢目标保护: EKF 里 last_measurement_timestamp 是"最后一次有观测"的帧时刻,
                 // 它距该帧的时间超过 target_lost_s 就不再允许开火(跟踪器本身 LOST_TIMEOUT_S

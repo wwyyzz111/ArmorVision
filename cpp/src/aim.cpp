@@ -140,20 +140,22 @@ static double ballistic_drop(double horiz_m, double fly_s, double v0_mps,
 //  实测落点高度(炮口正对装甲、无弹道补偿时)与目标距离的拟合:
 //    数据 (距离 m -> 落点相对装甲板中心水平面的高度 cm, 正=偏高):
 //      0.6 -> 6.85, 1.2 -> 4.65, 1.8 -> 2.50, 2.4 -> 1.35, 3.0 -> 0.00, 3.6 -> -4.00
-//      5.4 -> -17.42  (第 7 点: 新补偿在 5.4m 抬高 24.12cm 后偏高 6.7cm, 反推原始落点 -17.42;
-//                      注: 上一轮旧补偿(抬高17.89cm)后测偏低6.2cm 反推 -24.09, 两次互相矛盾, 以最新为准)
-//    三次最小二乘拟合 (R^2 = 0.9968, 最大残差 0.80cm):
-//      f(d) = -0.225574 d^3 + 1.237640 d^2 - 5.079184 d + 9.390197   [cm]
+//      5.4 -> -29.10  (两次 5.4m 残差 -6.2cm/+6.7cm 只有在“代码用的 EKF 距离 = 炮口距离 + 0.645m”时
+//                      才自洽, 由此反推炮口距离 5.4m 处原始落点 = -29.10cm)
+//    三次最小二乘拟合 (R^2 = 0.9995, 最大残差 0.48cm):
+//      f(d) = -0.587846 d^3 + 3.445549 d^2 - 8.920099 d + 11.146265   [cm]
 //    区间外按端点斜率线性外推(避免三次多项式远处的病态外推)。
+//  注意: 上面的 d 是“炮口→装甲板”距离; 代码里传入的 d 必须先减去炮口前伸量
+//        aim_comp_range_offset_m (EKF原点到炮口约 0.645m)。
 //  返回值: 把瞄准点抬高多少米 (正=抬高)。落点偏高(f>0) -> 需要压低 -> 返回负值。
 // ============================================================================
 static double aim_height_compensation_m(double d_m) {
     const double d_lo = 0.6, d_hi = 5.4;
     auto f = [](double d) {
-        return ((-0.225574 * d + 1.237640) * d - 5.079184) * d + 9.390197;
+        return ((-0.587846 * d + 3.445549) * d - 8.920099) * d + 11.146265;
     };
     auto fp = [](double d) {
-        return (-0.676722 * d + 2.475280) * d - 5.079184;
+        return (-1.763538 * d + 6.891098) * d - 8.920099;
     };
     const double d = std::max(0.05, d_m);
     double f_cm;
@@ -169,7 +171,8 @@ bool aim_pipeline(const TrackResult& track, const ArmorTracker& tracker,
                   double drag_k, double target_dt_floor_s,
                   double& yaw_delta, double& pitch_delta,
                   double& fly_time_used, double& range_m,
-                  double target_z_offset_m, bool aim_comp_enable, double aim_comp_sign) {
+                  double target_z_offset_m, bool aim_comp_enable, double aim_comp_sign,
+                  double aim_comp_range_offset_m) {
     yaw_delta = pitch_delta = fly_time_used = 0.0;
     range_m = 0.0;
     const double lat = std::max(0.0, latency_s);
@@ -214,7 +217,9 @@ bool aim_pipeline(const TrackResult& track, const ArmorTracker& tracker,
     double comp_up_m = 0.0;
     if (aim_comp_enable) {
         const double d_horiz = std::hypot(target[0], target[1]);
-        comp_up_m = aim_comp_sign * aim_height_compensation_m(d_horiz);
+        // 拟合表用的是炮口→装甲板距离; EKF 距离(相机/云台原点→目标)比它多枪口前伸量
+        const double d_muzzle = std::max(0.05, d_horiz - aim_comp_range_offset_m);
+        comp_up_m = aim_comp_sign * aim_height_compensation_m(d_muzzle);
     }
     if (target_z_offset_m != 0.0 || comp_up_m != 0.0) target[2] -= (target_z_offset_m + comp_up_m);
 

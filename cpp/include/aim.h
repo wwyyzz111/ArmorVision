@@ -53,7 +53,8 @@ bool aim_pipeline(const TrackResult& track, const ArmorTracker& tracker,
                   double& fly_time_used, double& range_m,
                   double target_z_offset_m = 0.0,   // 瞄准点额外抬高(米): 实弹落点偏低时手动微调
                   bool aim_comp_enable = false,     // 是否启用按距离查表的实测落点补偿
-                  double aim_comp_sign = 1.0);      // 实测数据符号: +1=数据里正=落点偏高(需要压低瞄准)
+                  double aim_comp_sign = 1.0,       // 实测数据符号: +1=数据里正=落点偏高(需要压低瞄准)
+                  double aim_comp_range_offset_m = 0.0);  // EKF原点到炮口的水平前伸量: 查表距离用 range-此值
 // 兼容旧接口(只补帧龄/处理延迟 + 可选弹道), 内部转调 aim_pipeline
 bool angle_delta_from_imu_reference_predict(const TrackResult& track,
                                             const ArmorTracker* tracker,

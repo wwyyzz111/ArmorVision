@@ -24,5 +24,6 @@
   "target_lost_s": 0.25,
   "aim_offset_mm": 0.0,
   "aim_comp_enable": 1,
-  "aim_comp_sign": 1
+  "aim_comp_sign": 1,
+  "aim_comp_range_offset_m": 0.645
 }
