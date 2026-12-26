@@ -79,14 +79,14 @@ ArmorVision/
 - 编译必须 `-DHAVE_MVS_SDK=ON`（该选项默认 OFF → 编出无海康相机支持的版本，运行时报 “OpenCV 打开相机失败(无 MVS SDK)”）
 - 运行要 `--port /dev/ttyTHS0`（`params.json` 默认 `serial_port` 是 `/dev/ttyCH9344USB0`）
 - `bullet_v0_mps` 默认 **0**：弹丸飞行时间/重力/阻力补偿关闭，只有「帧龄 + `latency_ms`(默认 10ms)」的锚点圆弧外推生效。要完整弹道补偿加 `--v0 <实际初速>`
-  - 本机实测初速 **18.01 m/s**；枪口离地约 **350 mm**，与相机/云台原点近似同高 → 不需要额外竖直偏移，PnP 测得的相对高度 + 下坠修正即可。systemd 启动已加 `--v0 18.01`（纯重力；空气阻力 `--drag-k` 待标定）
-- `camera_fps` 参数默认仍是 30，但本分支在 Jetson 上以 `--fps 120 --exposure 10000 --v0 18.01` 运行（见「开机自启动」）；旧 USB 线在 40/60fps 会触发 USB3 reset，换线后才放开
+  - 本机实测初速 **18.01 m/s**；枪口离地约 **350 mm**，与相机/云台原点近似同高 → 不需要额外竖直偏移，PnP 测得的相对高度 + 下坠修正即可。**当前 systemd 未加 `--v0`（弹道补偿关闭）**；要开加 `--v0 18.01`（纯重力；空气阻力 `--drag-k` 待标定）。注意开之前确认 aim.cpp 的下坠符号修复已生效
+- `camera_fps` 参数默认仍是 30，但本分支在 Jetson 上以 `--fps 120 --exposure 10000` 运行（见「开机自启动」）；旧 USB 线在 40/60fps 会触发 USB3 reset，换线后才放开
 - 本分支根目录**没有 `main.py`**（Gitee 源仓库的 Python 拷贝在 `src/main.py`，与 C++ 不同步）；上板以 C++ 为准
 - `[TRK]` 调试行：`cpp/src/main.cpp` 搜索 `[TRK]` 可整段删除
 
 ## 管线概览
 
-1. **取流**：海康 MV-CS016-10UC，1440×1080 BayerRG8，`target_fps` 参数默认 30（限速防 USB3 endpoint halt / device reset）；**本分支在 Jetson 上以 `--fps 120 --exposure 10000` 运行**（约 98fps；换新 USB3 线后；曝光 10ms → 上限 ~100fps），`--v0 18.01` 开弹道补偿，手动曝光/增益/Gamma、手动白平衡
+1. **取流**：海康 MV-CS016-10UC，1440×1080 BayerRG8，`target_fps` 参数默认 30（限速防 USB3 endpoint halt / device reset）；**本分支在 Jetson 上以 `--fps 120 --exposure 10000` 运行**（约 98fps；换新 USB3 线后；曝光 10ms → 上限 ~100fps），手动曝光/增益/Gamma、手动白平衡
 2. **检测**：YOLO11n-pose（4 个角点 + 类别），TensorRT FP16，letterbox 640/768
 3. **角点细化**：`refine_corners` —— 4 种二值化（adaptive/otsu_inv/otsu/canny）→ 轮廓 → minAreaRect → 面积/位移/边长代价筛选，通过则用细化四边形
 4. **PnP**：解装甲板位姿 & 外法线 yaw，带重投影误差
@@ -242,7 +242,7 @@ trtexec --onnx=best_640.onnx --fp16 --memPoolSize=workspace:1024MiB --saveEngine
 ### 2026-12 调优后（链路性能优化）
 
 > **两条真机约束**：① 曝光保持 **11000 us** 不砍（降曝光伤识别）；② 相机帧率锁 **30 fps** 不开（不锁会 USB3 溢出触发 `tegra-xusb` endpoint halt / device reset）。
-> 实测放宽这两项只多 1~2 fps，属于换识别效果换帧率的错误方向——**已撤回**。（这是 Gitee main 的结论；**本分支当前运行参数是 `--fps 120 --exposure 10000 --v0 18.01`**，实测 ~98fps，见下「本分支在 Orin Nano 上的实测」。）帧率余量全部来自下列计算链路优化。
+> 实测放宽这两项只多 1~2 fps，属于换识别效果换帧率的错误方向——**已撤回**。（这是 Gitee main 的结论；**本分支当前运行参数是 `--fps 120 --exposure 10000`**（`--v0` 未加 = 弹道补偿关闭），实测 ~98fps，见下「本分支在 Orin Nano 上的实测」。）帧率余量全部来自下列计算链路优化。
 
 调优点（C++ 主程序，Python 版未改）：
 - 预处理改 OpenCV 整型快速路径（resize → copyTo 画布 → cvtColor → convertTo 1/255 → 逐行去交织成 CHW），去掉逐像素 float 循环与每帧新建 Mat
@@ -268,6 +268,7 @@ trtexec --onnx=best_640.onnx --fp16 --memPoolSize=workspace:1024MiB --saveEngine
 | `--fps 90`，无目标 | 89.4~89.9 | 3~4.4 ms | 11.2 ms | 0 | 0 | 0 |
 | `--fps 60`，有目标 | 57.7~59.3 | 6.4~7.5 ms | 11.2 ms | 2.5~3.7 ms | 0.3~0.5 ms | 0.1/0.1 ms |
 | `--fps 120 --exposure 10000`，无目标 | 97.8~98.0（cam≈98） | 3.2~3.8 ms | 10.2 ms | 0 | 0 | 0 |
+| `--fps 120 --exposure 10000`，有目标（1 块板） | 98.1~98.2 | 4.7~5.2 ms | 10.2 ms | 1.5~1.8 ms | 0.3 ms | 0.1/0.1 ms |
 
 - `det` 是「submit→collect」的墙钟（含与 CPU 段的重叠），不是纯推理；纯 GPU compute：768 引擎 ≈ 9.57 ms、640 ≈ 7.13 ms（trtexec）
 - 曝光 11000 us 时帧率上限 ≈ 1/0.011 ≈ 90.9 fps；当前部署用 `--exposure 10000`（上限 ≈100fps，实测 98fps）
@@ -290,7 +291,7 @@ WorkingDirectory=/home/jyu/ArmorVision_gitee
 Environment=MVCAM_COMMON_RUNENV=/opt/MVS/lib
 Environment=LD_LIBRARY_PATH=/opt/MVS/lib/aarch64:/opt/MVS/lib
 ExecStartPre=/bin/sleep 15
-ExecStart=/home/jyu/ArmorVision_gitee/cpp/build/bin/armor_vision --port /dev/ttyTHS0 --baud 921600 --stream 8080 --engine best_cpp_768.engine --fps 120 --exposure 10000 --v0 18.01
+ExecStart=/home/jyu/ArmorVision_gitee/cpp/build/bin/armor_vision --port /dev/ttyTHS0 --baud 921600 --stream 8080 --engine best_cpp_768.engine --fps 120 --exposure 10000
 Restart=always
 RestartSec=5
 StandardOutput=append:/tmp/gitee_auto.log
