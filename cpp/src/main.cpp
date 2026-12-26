@@ -86,6 +86,7 @@ struct AppConfig {
     double aim_comp_sign = 1.0;    // +1: 实测数据里正=落点偏高(补偿为压低瞄准); -1 则相反
     double predict_lead_scale = 1.0;  // 预测提前量缩放: 传给 aim_pipeline 的 (帧龄 + latency_ms) 乘该系数
     double aim_comp_range_offset_m = 0.0;  // 炮口前伸量: EKF距离 - 此值 = 炮口→装甲板距离(用于查拟合表)
+    double mcu_latency_ms = 0.0;   // 串口/单片机接收处理延迟(ms): 额外超前, 不参与 predict_lead_scale 缩放
 };
 
 // 极简 JSON 读取(避免引入 jsoncpp 依赖，仅解析本工程需要的字段)
@@ -278,6 +279,8 @@ int main(int argc, char** argv) {
             if (v >= 0) cfg.predict_lead_scale = v;
             v = json_get_number(pj, "aim_comp_range_offset_m", -1);
             if (v >= 0) cfg.aim_comp_range_offset_m = v;
+            v = json_get_number(pj, "mcu_latency_ms", -1);
+            if (v >= 0) cfg.mcu_latency_ms = v;
         }
     }
 
@@ -310,10 +313,11 @@ int main(int argc, char** argv) {
         else if (a == "--aim-comp-sign" && i + 1 < argc) cfg.aim_comp_sign = (std::atoi(argv[++i]) >= 0) ? 1.0 : -1.0;
         else if (a == "--predict-lead-scale" && i + 1 < argc) cfg.predict_lead_scale = std::atof(argv[++i]);
         else if (a == "--aim-comp-range-offset" && i + 1 < argc) cfg.aim_comp_range_offset_m = std::atof(argv[++i]);
+        else if (a == "--mcu-latency-ms" && i + 1 < argc) cfg.mcu_latency_ms = std::atof(argv[++i]);
     }
 
-    std::fprintf(stderr, "[AIM] latency_ms=%.1f predict_lead_scale=%.2f v0=%.2f aim_comp=%d sign=%.0f aim_offset_mm=%.1f range_offset=%.3fm\n",
-                 cfg.latency_ms, cfg.predict_lead_scale, cfg.bullet_v0_mps,
+    std::fprintf(stderr, "[AIM] latency_ms=%.1f predict_lead_scale=%.2f mcu_latency_ms=%.1f v0=%.2f aim_comp=%d sign=%.0f aim_offset_mm=%.1f range_offset=%.3fm\n",
+                 cfg.latency_ms, cfg.predict_lead_scale, cfg.mcu_latency_ms, cfg.bullet_v0_mps,
                  cfg.aim_comp_enable ? 1 : 0, cfg.aim_comp_sign, cfg.aim_offset_mm,
                  cfg.aim_comp_range_offset_m);
 
@@ -783,7 +787,9 @@ int main(int argc, char** argv) {
             // 帧龄 = 当前单调时钟 - 该帧时间戳; 帧龄 + 固定处理延迟 + 弹丸飞行时间 统一进预测
             const double frame_age = std::max(0.0, monotonic_seconds() - timestamp);
             // 预测提前量可整体缩放(predict_lead_scale): 只缩放 帧龄+固定延迟; 飞行时间(v0>0) 不缩放
-            const double latency_s = (frame_age + cfg.latency_ms * 1e-3) * cfg.predict_lead_scale;
+            // 串口/单片机接收处理延迟 mcu_latency_ms 是真实物理延迟, 额外叠加(不被 predict_lead_scale 缩放)
+            const double latency_s = (frame_age + cfg.latency_ms * 1e-3) * cfg.predict_lead_scale
+                                   + cfg.mcu_latency_ms * 1e-3;
             if (aim_pipeline(*track, tracker, latest_quat, latency_s, cfg.bullet_v0_mps,
                              cfg.gravity_mps2, cfg.drag_k, 0.0,
                              yaw_delta, pitch_delta, fly_used, range_used,

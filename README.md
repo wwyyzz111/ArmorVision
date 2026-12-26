@@ -83,6 +83,7 @@ ArmorVision/
 - 运行要 `--port /dev/ttyTHS0`（`params.json` 默认 `serial_port` 是 `/dev/ttyCH9344USB0`）
 - `aim_offset_mm`（当前 0.0 = 关闭）：手动瞄准点竖直抬高几毫米（正=抬高）；改 `params.json` 或加 `--aim-offset-mm <mm>` 重启生效
 - `predict_lead_scale`（当前 0.7）：预测提前量缩放，只缩放 `(帧龄 + latency_ms)`；改 `params.json` 或加 `--predict-lead-scale <S>` 重启生效
+- `mcu_latency_ms`（当前 5.0）：串口/单片机接收处理延迟(ms)。在缩放后的超前量上**额外叠加**（不受 `predict_lead_scale` 缩放）：`latency_s = (帧龄 + latency_ms) × predict_lead_scale + mcu_latency_ms`；CLI `--mcu-latency-ms` 可调，启动日志 `[AIM]` 会打印
 - `aim_comp_enable` / `aim_comp_sign`（当前 1 / 1）：实测距离-落点曲线（见上表）。**这条曲线是在弹道补偿关闭（v0=0）时测的**，不要把 `--v0 18.01` 一起开（会重复补偿）；关闭用 `--no-aim-comp` 或 `aim_comp_enable: 0`
 - `aim_comp_range_offset_m`（当前 0.645）：炮口前伸量。查表用 `EKF 原点→目标距离 − 该值` = 炮口→装甲板距离；如果你们的距离本来就是从相机/云台原点量的，把它设 0
 - `bullet_v0_mps` 默认 **0**：弹丸飞行时间/重力/阻力补偿关闭，只有「帧龄 + `latency_ms`(默认 10ms)」的锚点圆弧外推生效。要完整弹道补偿加 `--v0 <实际初速>`
