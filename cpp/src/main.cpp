@@ -84,6 +84,7 @@ struct AppConfig {
     double aim_offset_mm = 0.0;    // 瞄准点竖直抬高(毫米): 实弹落点偏低时手动微调
     bool aim_comp_enable = true;   // 实测距离-落点补偿(aim.cpp 里的三次拟合)
     double aim_comp_sign = 1.0;    // +1: 实测数据里正=落点偏高(补偿为压低瞄准); -1 则相反
+    double predict_lead_scale = 1.0;  // 预测提前量缩放: 传给 aim_pipeline 的 (帧龄 + latency_ms) 乘该系数
 };
 
 // 极简 JSON 读取(避免引入 jsoncpp 依赖，仅解析本工程需要的字段)
@@ -272,6 +273,8 @@ int main(int argc, char** argv) {
             if (v >= 0) cfg.aim_comp_enable = (v != 0);
             v = json_get_number(pj, "aim_comp_sign", 0);
             if (v != 0) cfg.aim_comp_sign = (v > 0) ? 1.0 : -1.0;
+            v = json_get_number(pj, "predict_lead_scale", -1);
+            if (v >= 0) cfg.predict_lead_scale = v;
         }
     }
 
@@ -302,7 +305,12 @@ int main(int argc, char** argv) {
         else if (a == "--aim-offset-mm" && i + 1 < argc) cfg.aim_offset_mm = std::atof(argv[++i]);
         else if (a == "--no-aim-comp") cfg.aim_comp_enable = false;
         else if (a == "--aim-comp-sign" && i + 1 < argc) cfg.aim_comp_sign = (std::atoi(argv[++i]) >= 0) ? 1.0 : -1.0;
+        else if (a == "--predict-lead-scale" && i + 1 < argc) cfg.predict_lead_scale = std::atof(argv[++i]);
     }
+
+    std::fprintf(stderr, "[AIM] latency_ms=%.1f predict_lead_scale=%.2f v0=%.2f aim_comp=%d sign=%.0f aim_offset_mm=%.1f\n",
+                 cfg.latency_ms, cfg.predict_lead_scale, cfg.bullet_v0_mps,
+                 cfg.aim_comp_enable ? 1 : 0, cfg.aim_comp_sign, cfg.aim_offset_mm);
 
     // 1. 加载内参
     Mat3 K;
@@ -769,7 +777,8 @@ int main(int argc, char** argv) {
             double yaw_delta, pitch_delta, fly_used = 0.0, range_used = 0.0;
             // 帧龄 = 当前单调时钟 - 该帧时间戳; 帧龄 + 固定处理延迟 + 弹丸飞行时间 统一进预测
             const double frame_age = std::max(0.0, monotonic_seconds() - timestamp);
-            const double latency_s = frame_age + cfg.latency_ms * 1e-3;
+            // 预测提前量可整体缩放(predict_lead_scale): 只缩放 帧龄+固定延迟; 飞行时间(v0>0) 不缩放
+            const double latency_s = (frame_age + cfg.latency_ms * 1e-3) * cfg.predict_lead_scale;
             if (aim_pipeline(*track, tracker, latest_quat, latency_s, cfg.bullet_v0_mps,
                              cfg.gravity_mps2, cfg.drag_k, 0.0,
                              yaw_delta, pitch_delta, fly_used, range_used,

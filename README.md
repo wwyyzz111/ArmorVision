@@ -76,11 +76,13 @@ ArmorVision/
 | `cpp/src/aim.cpp` | **修正弹道下坠方向**：`aim_pipeline` 里 `target[2] += drop` → `target[2] -= drop`（EKF 系 z 向下为正，下坠要让瞄准点抬高） | Gitee 原实现符号反了：v0>0 时会瞄得更低（3m/v0=25 时约 −1.35°，应为 +1.35°），`test_track.cpp` 的“理论值”也是负的。本分支已修正，并同步改 `test_track.cpp` 期望值 |
 | `cpp/include/aim.h`、`cpp/src/aim.cpp`、`cpp/src/main.cpp`、`cpp/config/params.json` | **新增竖直瞄准偏移 `aim_offset_mm`**（params 当前 0.0 = 关闭；`--aim-offset-mm N` 或 params 可调）：`aim_pipeline` 在预测出瞄准点后 `target[2] -= target_z_offset_m` 把目标坐标抬高几毫米。main.cpp 读 params/CLI 并传入（`cfg.aim_offset_mm * 1e-3`） | 实弹落点比目标偏下时做标定补偿。验证：3m 处 5mm → pitch +0.0954°（理论 atan(0.005/3)=0.0955°）；实车试过 5/20mm，当前关闭。不影响旧调用方（`target_z_offset_m` 默认 0） |
 | `cpp/include/aim.h`、`cpp/src/aim.cpp`、`cpp/src/main.cpp`、`cpp/config/params.json` | **实测距离-落点补偿（`aim_comp_enable` 默认开 / `aim_comp_sign` 默认 +1）**：数据 0.6/1.2/1.8/2.4/3.0/3.6/5.4 m → 落点相对装甲中心水平面高度 6.85/4.65/2.50/1.35/0.00/-4.00/-17.42 cm（正=偏高；5.4m 点由“新补偿抬高 24.12cm 后偏高 6.7cm”反推；此前旧补偿后偏低 6.2cm 反推 -24.09，两次矛盾，以最新为准）；三次拟合 `f(d) = -0.225574d³ + 1.237640d² - 5.079184d + 9.390197` [cm]（R²=0.9968，最大残差 0.80cm），瞄准点抬高 `-f(d)`；区间外按端点斜率线性外推（<0.6: -3.84cm/m, >5.4: -11.45cm/m） | 炮口正对装甲、`v0=0`、`aim_offset=0` 时实测。板上验证（本轮重拟合后）：3m 处开启补偿 pitch 增量 +0.1525°，理论 +0.1526°（f(3m)=-0.799cm）。数据是炮口→装甲板距离；代码按 EKF 原点(相机/云台)→目标水平距离查表（相差枪口前伸量，待标定）。关闭：`--no-aim-comp` 或 params `aim_comp_enable: 0`；符号相反改 `aim_comp_sign: -1` |
+| `cpp/src/main.cpp`、`cpp/config/params.json` | **预测超前量缩放 `predict_lead_scale`**（当前 0.5；`--predict-lead-scale S` 可调）：`latency_s = (帧龄 + latency_ms) × S` 传给 `aim_pipeline`（飞行时间不缩放）；启动时打印 `[AIM] latency_ms=… predict_lead_scale=… v0=… aim_comp=… sign=… aim_offset_mm=…` | 目标运动预测超前过大/过头时压低（当前 0.5：有效超前 ~24~28ms → ~12~14ms）；S=0 等价于不超前，S=1 恢复原值 |
 
 实机注意（踩过的坑）：
 - 编译必须 `-DHAVE_MVS_SDK=ON`（该选项默认 OFF → 编出无海康相机支持的版本，运行时报 “OpenCV 打开相机失败(无 MVS SDK)”）
 - 运行要 `--port /dev/ttyTHS0`（`params.json` 默认 `serial_port` 是 `/dev/ttyCH9344USB0`）
 - `aim_offset_mm`（当前 0.0 = 关闭）：手动瞄准点竖直抬高几毫米（正=抬高）；改 `params.json` 或加 `--aim-offset-mm <mm>` 重启生效
+- `predict_lead_scale`（当前 0.5）：预测提前量缩放，只缩放 `(帧龄 + latency_ms)`；改 `params.json` 或加 `--predict-lead-scale <S>` 重启生效
 - `aim_comp_enable` / `aim_comp_sign`（当前 1 / 1）：实测距离-落点曲线（见上表）。**这条曲线是在弹道补偿关闭（v0=0）时测的**，不要把 `--v0 18.01` 一起开（会重复补偿）；关闭用 `--no-aim-comp` 或 `aim_comp_enable: 0`
 - `bullet_v0_mps` 默认 **0**：弹丸飞行时间/重力/阻力补偿关闭，只有「帧龄 + `latency_ms`(默认 10ms)」的锚点圆弧外推生效。要完整弹道补偿加 `--v0 <实际初速>`
   - 本机实测初速 **18.01 m/s**；枪口离地约 **350 mm**，与相机/云台原点近似同高 → 不需要额外竖直偏移，PnP 测得的相对高度 + 下坠修正即可。**当前 systemd 未加 `--v0`（弹道补偿关闭）**；要开加 `--v0 18.01`（纯重力；空气阻力 `--drag-k` 待标定）。注意开之前确认 aim.cpp 的下坠符号修复已生效
