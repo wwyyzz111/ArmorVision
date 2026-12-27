@@ -76,9 +76,9 @@ constexpr double MIN_QUAD_AREA_PX    = 200.0;
 // ============================================================================
 // ⑤ 几何标定
 // ============================================================================
-// 2026-12-27 实测白色数字面板四角宽×高为 57×90 mm（不是整块装甲外板 140×120 mm）
-constexpr double DIGIT_WIDTH_M   = 0.057;
-constexpr double DIGIT_HEIGHT_M  = 0.090;
+// 2026-12-27 18:10 按用户要求回滚为之前的数字四角尺寸 70×105 mm
+constexpr double DIGIT_WIDTH_M   = 0.070;
+constexpr double DIGIT_HEIGHT_M  = 0.105;
 // 小装甲板外形尺寸(只用于开火命中窗口/面朝门限, 不参与 PnP; 2026-12-27 实测 宽140mm 高120mm)
 constexpr double ARMOR_PLATE_WIDTH_M  = 0.140;
 constexpr double ARMOR_PLATE_HEIGHT_M = 0.120;
