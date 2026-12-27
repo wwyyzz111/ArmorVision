@@ -1,7 +1,7 @@
 # ArmorVision 当前帧率优化说明
 
 > 版本：2026-12-27 混合版  
-> 代码：`E:\codex\rm\ArmorVision_perf`（分支 `perf_main_ekf`，提交 `8c6640e`）  
+> 代码：`E:\codex\rm\ArmorVision_perf`（分支 `perf_main_ekf`，最新提交见 `git log`）  
 > 部署：Jetson `/home/jyu/ArmorVision_gitee`  
 > 目标：在保留 `ac79e8d/main` EKF 逻辑的前提下，恢复 Gitee 版的高帧率流水线。
 
@@ -18,21 +18,22 @@
 实测日志：
 
 ```text
-[FPS] 89.4 cam=89.4 | loop 2.7ms det 11.1 refine 0.0 pnp 0.0 ekf 0.0 aim 0.0 draw 0.0 pub 0.0 | boxes 0.0 | imu=LIVE good=... bad=...
+[FPS] 79.8 cam=89.8 | loop 12.2ms det 12.3 refine 8.1 pnp 0.4 ekf 0.0 aim 0.0 draw 0.3 pub 0.0 | boxes 1.0 | imu=LIVE good=... bad=...
 ```
 
-关键数据：
+当前画面有目标（`boxes=1`），并且已按要求移除“大 ROI 降采样”和“无客户端跳过编码”两项优化。关键数据：
 
 | 项目 | 当前值 | 说明 |
 |---|---:|---|
-| 整机 FPS | 约 89.4 | 当前画面无目标时实测 |
-| 相机实际 FPS | 约 89.4 | 曝光 11ms，理论极限约 90.9fps |
-| 检测器耗时 `det` | 约 11.1ms | GPU 推理墙钟，异步隐藏 |
-| 主循环 CPU `loop` | 约 2.7～3.9ms | 无目标时的主线程处理耗时 |
-| `refine/pnp/ekf/aim` | 约 0.0ms | 当前 `boxes=0`，没有参与帧级负载 |
+| 整机 FPS | 约 79.8～82 | 有目标、移除两项优化后实测 |
+| 相机实际 FPS | 约 89.8 | 曝光 11ms，理论上限约 90.9fps |
+| 检测器耗时 `det` | 约 12.3～12.6ms | GPU 推理墙钟，异步隐藏 |
+| 主循环 CPU `loop` | 约 12.2～12.6ms | 有目标时的主线程处理耗时 |
+| `refine` | 约 8.1ms | 移除大 ROI 降采样后 CPU 细化耗时 |
+| `pnp` | 约 0.4ms | 当前 PnP 枚举走串行 |
 | IMU | LIVE | `good` 持续增长，`bad` 偶发 0/1 |
 
-> 当前 89.4fps 是**无目标画面**下的数据。有目标时 refine/PnP/EKF 会进入主循环，CPU 段负载上升；90fps 目标仍要求有目标时复测。当前曝光 11ms 已接近 90fps 上限；想进一步到接近 98fps，需要把曝光降到约 10ms，并确认 USB3 稳定性。
+> 当前约 80fps 是**有目标**且移除了大 ROI 降采样 / 无客户端跳过编码后的数据；无目标时的 89.4fps 是上一版记录。大 ROI 降采样被移除后 refine 约占 8.1ms；无客户端跳过编码被移除后，`stream_every=3` 时即使没有客户端也会执行 JPEG 编码。
 
 ## 2. 优化目标与边界
 
@@ -121,6 +122,7 @@
 
 - `threads=0` 时自动取 `CPU 核数 - 1`；当前 6 核 Orin，因此线程池为 5 个 worker；
 - `ThreadPool` 用于 refine 批次并行（按检测框/通道分摊）；
+- 当前已移除“大 ROI 降采样”：`refine.cpp` 不再把长边 >256px 的 ROI 缩小 0.5/0.25 倍，始终按原尺寸做 4 路 refine；
 - PnP 的 181 朝向枚举也保留了线程池实现，但当前 `g_pnp_parallel_enabled` 默认为 false，走串行；原因是 NX/Orin 上单框枚举约 0.7ms，线程唤醒开销可能大于收益；
 - PnP 线程池版本同样保留 `Kt = K * translation` 修复，避免性能合并把旧 PnP bug 带回来。
 
@@ -129,9 +131,8 @@
 - 主线程不再直接 `putText/polylines`，只构造 `HudSnapshot`；
 - `HudSnapshot` 包含检测框、角点、refine 四边形、EKF 四块板预测框（浅紫色四边形）和文本；
 - 推流编码线程负责缩放、画 HUD、JPEG 编码；
-- 没有客户端时不编码、不拷贝工作帧；
 - `stream_every=3`，默认约每 3 帧推一帧；
-- 当前 `enable_hud=1`，但当前没有观看客户端，编码线程不会画 HUD。
+- 当前已移除“无客户端跳过编码”：即使 `client_count_=0`，编码线程仍按 `stream_every` 编码并画 HUD。
 
 ### 4.6 CPU governor
 
@@ -144,8 +145,8 @@
 
 - 默认 `stream_every=3`；
 - 推流分辨率默认 640 宽；
-- 没有客户端直接跳过推流工作；
 - HUD 只在需要发布的帧上构造/绘制。
+- 当前不会再因为没有客户端而跳过编码；`client_count_` 只用于连接状态，不再作为编码跳过条件。
 
 ## 5. EKF 一致性保护
 
@@ -166,20 +167,20 @@
 
 ## 6. 性能分析与当前瓶颈
 
-当前无目标场景：
+当前有目标场景（boxes=1，已移除大 ROI 降采样/无客户端跳过编码）：
 
 ```text
-FPS ≈ 89.4
-相机曝光 11ms → 理论上限 ≈ 90.9fps
-检测墙钟 11.1ms
-主循环 CPU 2.7～3.9ms
+FPS ≈ 80
+相机实际 ≈ 89.8fps
+检测墙钟 ≈ 12.5ms
+主循环 CPU ≈ 12.4ms（refine ≈ 8.1ms）
 ```
 
 在当前配置下，限制帧率的主要是：
 
-1. **曝光 11ms**：相机周期约 11ms 量级；
-2. **TensorRT 推理 11.1ms**：异步隐藏了它和 CPU 的串行相加，但不能超过推理/曝光周期；
-3. CPU 段目前约 2.7～3.9ms，90fps 的 11.1ms 帧周期内仍有约 7～8ms 余量。
+1. **CPU 段约 12.4ms**：主要来自移除降采样后的 refine（约 8.1ms）；
+2. **相机/曝光 11ms**：相机实际约 89.8fps；
+3. **检测 12.5ms**：与 CPU 段重叠，但当前 CPU 段更重，整机约 80fps。
 
 如果目标更高：
 
@@ -187,7 +188,7 @@ FPS ≈ 89.4
 - 960 引擎会增加推理时间，通常反而降低 FPS；
 - `refine_gpu=1` 可作为后续试验项，当前默认关闭；
 - PnP 并行当前默认关闭，不建议在未实测前强行打开；
-- 推流客户端越多，编码线程负载越高，但不阻塞 EKF 主循环。
+- 推流客户端越多，编码线程负载越高，但不阻塞 EKF 主循环；当前无客户端也会按 `stream_every` 编码。
 
 ## 7. 复现与验证命令
 
@@ -233,14 +234,14 @@ tr '\r' '\n' < /tmp/gitee_auto.log | grep -a -E '\[TRT\]|\[pool\]|\[FPS\]|PNP|tr
 |---|---|
 | Gitee main | GPU 预处理、线程池、HUD 编码线程、CPU governor、异步检测、零拷贝 pinned |
 | GitHub `ac79e8d` / main | EKF tracker/aim、PnP 修复、帧源时间戳语义 |
-| 当前本地提交 | `8d033d3` 性能合并；`8c6640e` HUD 预测框恢复 |
+| 当前本地提交 | `8d033d3` 性能合并；`8c6640e` HUD 预测框恢复；`5549bb3` 移除大 ROI 降采样/无客户端跳过编码 |
 
 当前工作区：
 
 ```text
 E:\codex\rm\ArmorVision_perf
 分支: perf_main_ekf
-最新提交: 8c6640e
+最新提交: 5549bb3
 ```
 
 当前 Jetson 部署已包含上述改动；旧的 602c 版本备份在：
@@ -251,8 +252,9 @@ E:\codex\rm\ArmorVision_perf
 
 ## 9. 待验证事项
 
-- [ ] 有目标（尤其是静止靶、逆时针小陀螺、高速旋转）时的实测 FPS；
-- [ ] 有目标时 `refine/pnp/ekf/aim` 的实际耗时；
+- [x] 有目标（静止靶）时的实测 FPS：约 80fps；
+- [x] 有目标时 `refine/pnp/ekf/aim` 的实际耗时：refine ≈8.1ms、pnp ≈0.4ms；
+- [ ] 逆时针小陀螺、高速旋转时的 FPS 与 EKF 预测框贴合度；
 - [ ] 目标旋转时 EKF 四块预测框是否贴合；
 - [ ] 是否开启 `refine_gpu` 能进一步改善有目标场景；
 - [ ] 高帧率下相机 USB3 长时间稳定性；
