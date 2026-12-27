@@ -78,6 +78,9 @@ constexpr double MIN_QUAD_AREA_PX    = 200.0;
 // ============================================================================
 constexpr double DIGIT_WIDTH_M   = 0.070;
 constexpr double DIGIT_HEIGHT_M  = 0.105;
+// 小装甲板外形尺寸(只用于开火命中窗口/面朝门限, 不参与 PnP; 若考核靶尺寸不同改这里)
+constexpr double ARMOR_PLATE_WIDTH_M  = 0.135;
+constexpr double ARMOR_PLATE_HEIGHT_M = 0.125;
 constexpr int    ARMOR_NUM       = 4;
 constexpr double DEFAULT_ARMOR_RADIUS = 0.30;
 constexpr double ARMOR_PITCH_DEG = 15.0;
@@ -146,8 +149,8 @@ constexpr double AIM_TRUST_DEG        = 3.0;
 constexpr double FIRE_ANGLE_DEG       = 2.0;
 constexpr double FIRE_DIST_MIN_M      = 0.5;
 constexpr double FIRE_DIST_MAX_M      = 6.0;
-constexpr int    FIRE_DEBOUNCE_ON     = 8;
-constexpr int    FIRE_DEBOUNCE_OFF    = 6;
+constexpr int    FIRE_DEBOUNCE_ON     = 3;   // 98fps 下 ≈30ms
+constexpr int    FIRE_DEBOUNCE_OFF    = 2;   // ≈20ms
 
 // ============================================================================
 // 数学工具

@@ -85,6 +85,8 @@ struct AppConfig {
     bool aim_comp_enable = true;   // 实测距离-落点补偿(aim.cpp 里的三次拟合)
     double aim_comp_sign = 1.0;    // +1: 实测数据里正=落点偏高(补偿为压低瞄准); -1 则相反
     double predict_lead_scale = 1.0;  // 预测提前量缩放: 传给 aim_pipeline 的 (帧龄 + latency_ms) 乘该系数
+    double fire_tol_ratio = 0.35;      // 开火窗口: 允许的横向/竖向偏差 = 装甲半尺寸 * 该比例
+    double fire_face_min_cos = 0.6;    // 开火面朝门限: 预测命中时刻 装甲法线·弹道方向 的 cos 下限
     double aim_comp_range_offset_m = 0.0;  // 炮口前伸量: EKF距离 - 此值 = 炮口→装甲板距离(用于查拟合表)
     double mcu_latency_ms = 0.0;   // 串口/单片机接收处理延迟(ms): 额外超前, 不参与 predict_lead_scale 缩放
 };
@@ -277,6 +279,12 @@ int main(int argc, char** argv) {
             if (v != 0) cfg.aim_comp_sign = (v > 0) ? 1.0 : -1.0;
             v = json_get_number(pj, "predict_lead_scale", -1);
             if (v >= 0) cfg.predict_lead_scale = v;
+            v = json_get_number(pj, "gravity_mps2", -1);
+            if (v >= 0) cfg.gravity_mps2 = v;
+            v = json_get_number(pj, "fire_tol_ratio", -1);
+            if (v >= 0) cfg.fire_tol_ratio = v;
+            v = json_get_number(pj, "fire_face_min_cos", -1);
+            if (v >= 0) cfg.fire_face_min_cos = v;
             v = json_get_number(pj, "aim_comp_range_offset_m", -1);
             if (v >= 0) cfg.aim_comp_range_offset_m = v;
             v = json_get_number(pj, "mcu_latency_ms", -1);
@@ -312,14 +320,17 @@ int main(int argc, char** argv) {
         else if (a == "--no-aim-comp") cfg.aim_comp_enable = false;
         else if (a == "--aim-comp-sign" && i + 1 < argc) cfg.aim_comp_sign = (std::atoi(argv[++i]) >= 0) ? 1.0 : -1.0;
         else if (a == "--predict-lead-scale" && i + 1 < argc) cfg.predict_lead_scale = std::atof(argv[++i]);
+        else if (a == "--gravity" && i + 1 < argc) cfg.gravity_mps2 = std::atof(argv[++i]);
+        else if (a == "--fire-tol-ratio" && i + 1 < argc) cfg.fire_tol_ratio = std::atof(argv[++i]);
+        else if (a == "--fire-face-min" && i + 1 < argc) cfg.fire_face_min_cos = std::atof(argv[++i]);
         else if (a == "--aim-comp-range-offset" && i + 1 < argc) cfg.aim_comp_range_offset_m = std::atof(argv[++i]);
         else if (a == "--mcu-latency-ms" && i + 1 < argc) cfg.mcu_latency_ms = std::atof(argv[++i]);
     }
 
-    std::fprintf(stderr, "[AIM] latency_ms=%.1f predict_lead_scale=%.2f mcu_latency_ms=%.1f v0=%.2f aim_comp=%d sign=%.0f aim_offset_mm=%.1f range_offset=%.3fm\n",
+    std::fprintf(stderr, "[AIM] latency_ms=%.1f predict_lead_scale=%.2f mcu_latency_ms=%.1f v0=%.2f g=%.2f aim_comp=%d sign=%.0f aim_offset_mm=%.1f range_offset=%.3fm fire_tol=%.2f face_min=%.2f\n",
                  cfg.latency_ms, cfg.predict_lead_scale, cfg.mcu_latency_ms, cfg.bullet_v0_mps,
-                 cfg.aim_comp_enable ? 1 : 0, cfg.aim_comp_sign, cfg.aim_offset_mm,
-                 cfg.aim_comp_range_offset_m);
+                 cfg.gravity_mps2, cfg.aim_comp_enable ? 1 : 0, cfg.aim_comp_sign, cfg.aim_offset_mm,
+                 cfg.aim_comp_range_offset_m, cfg.fire_tol_ratio, cfg.fire_face_min_cos);
 
     // 1. 加载内参
     Mat3 K;
@@ -801,7 +812,24 @@ int main(int argc, char** argv) {
                 // 是 0.3s 才 reset, 这段窗口里 track 还在但已经不新鲜了)
                 const double obs_age = std::max(0.0, timestamp - tracker.last_measurement_time());
                 const bool target_fresh = obs_age < cfg.target_lost_s;
-                bool should_fire = target_fresh && fire_decision(aim, yaw_delta, pitch_delta);
+                // —— 距离自适应命中窗口 + 面朝门限(方案2): 5m 处固定 2° ≈ 17cm, 太宽 ——
+                bool should_fire = false;
+                if (target_fresh) {
+                    const double d_rng = std::max(0.3, range_used);
+                    const double tol_yaw = std::atan2(ARMOR_PLATE_WIDTH_M * cfg.fire_tol_ratio, d_rng);
+                    const double tol_pitch = std::atan2(ARMOR_PLATE_HEIGHT_M * cfg.fire_tol_ratio, d_rng);
+                    const bool aligned = std::abs(yaw_delta) <= tol_yaw && std::abs(pitch_delta) <= tol_pitch;
+                    // 命中瞬间(延迟+飞行时间后)装甲法线 vs 弹道方向的 cos
+                    const double t_imp = latency_s + fly_used;
+                    const Plate& mp = track->plates[track->matched_id];
+                    const double plate_yaw_now = std::atan2(mp.R(1, 0), mp.R(0, 0));
+                    const double plate_yaw_imp = plate_yaw_now + tracker.angular_velocity() * t_imp;
+                    const Vec3 tgt_imp = tracker.predict_anchor_plate(t_imp);
+                    const double shot_yaw = std::atan2(tgt_imp[1], tgt_imp[0]);
+                    const double face = std::cos(wrap_angle(plate_yaw_imp - shot_yaw - PI));
+                    const bool face_ok = face >= cfg.fire_face_min_cos;
+                    should_fire = aligned && face_ok && fire_decision(aim, yaw_delta, pitch_delta);
+                }
                 bool fire = fire_arbiter.update(should_fire);
                 uint32_t ts_ms = static_cast<uint32_t>(
                     std::max(0.0, (timestamp - program_start) * 1000.0));
