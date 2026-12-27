@@ -150,13 +150,17 @@ static double ballistic_drop(double horiz_m, double fly_s, double v0_mps,
 //        aim_comp_range_offset_m (EKF原点到炮口约 0.645m)。
 //  返回值: 把瞄准点抬高多少米 (正=抬高)。落点偏高(f>0) -> 需要压低 -> 返回负值。
 // ============================================================================
-static double aim_height_compensation_m(double d_m) {
-    const double d_lo = 0.6, d_hi = 5.0;
-    auto f = [](double d) {
-        return ((-0.262256 * d + 1.477767) * d - 5.528305) * d + 9.608481;
+static double aim_height_compensation_m(double d_m, const AimCompTable* t) {
+    const double a3 = t ? t->a3 : -0.262256;
+    const double a2 = t ? t->a2 : 1.477767;
+    const double a1 = t ? t->a1 : -5.528305;
+    const double a0 = t ? t->a0 : 9.608481;
+    const double d_lo = t ? t->d_lo : 0.6, d_hi = t ? t->d_hi : 5.0;
+    auto f = [a3, a2, a1, a0](double d) {
+        return ((a3 * d + a2) * d + a1) * d + a0;
     };
-    auto fp = [](double d) {
-        return (-0.786768 * d + 2.955534) * d - 5.528305;
+    auto fp = [a3, a2, a1](double d) {
+        return (3.0 * a3 * d + 2.0 * a2) * d + a1;
     };
     const double d = std::max(0.05, d_m);
     double f_cm;
@@ -173,7 +177,7 @@ bool aim_pipeline(const TrackResult& track, const ArmorTracker& tracker,
                   double& yaw_delta, double& pitch_delta,
                   double& fly_time_used, double& range_m,
                   double target_z_offset_m, bool aim_comp_enable, double aim_comp_sign,
-                  double aim_comp_range_offset_m) {
+                  double aim_comp_range_offset_m, const AimCompTable* comp_table) {
     yaw_delta = pitch_delta = fly_time_used = 0.0;
     range_m = 0.0;
     const double lat = std::max(0.0, latency_s);
@@ -220,7 +224,7 @@ bool aim_pipeline(const TrackResult& track, const ArmorTracker& tracker,
         const double d_horiz = std::hypot(target[0], target[1]);
         // 拟合表用的是炮口→装甲板距离; EKF 距离(相机/云台原点→目标)比它多枪口前伸量
         const double d_muzzle = std::max(0.05, d_horiz - aim_comp_range_offset_m);
-        comp_up_m = aim_comp_sign * aim_height_compensation_m(d_muzzle);
+        comp_up_m = aim_comp_sign * aim_height_compensation_m(d_muzzle, comp_table);
     }
     if (target_z_offset_m != 0.0 || comp_up_m != 0.0) target[2] -= (target_z_offset_m + comp_up_m);
 

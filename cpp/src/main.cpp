@@ -89,6 +89,7 @@ struct AppConfig {
     double fire_face_min_cos = 0.6;    // 开火面朝门限: 预测命中时刻 装甲法线·弹道方向 的 cos 下限
     double aim_comp_range_offset_m = 0.0;  // 炮口前伸量: EKF距离 - 此值 = 炮口→装甲板距离(用于查拟合表)
     double mcu_latency_ms = 0.0;   // 串口/单片机接收处理延迟(ms): 额外超前, 不参与 predict_lead_scale 缩放
+    std::string aim_comp_json = "cpp/config/aim_comp.json";  // 外部拟合补偿表(由 tools/fit_aim_comp.py 生成)
 };
 
 // 极简 JSON 读取(避免引入 jsoncpp 依赖，仅解析本工程需要的字段)
@@ -325,12 +326,55 @@ int main(int argc, char** argv) {
         else if (a == "--fire-face-min" && i + 1 < argc) cfg.fire_face_min_cos = std::atof(argv[++i]);
         else if (a == "--aim-comp-range-offset" && i + 1 < argc) cfg.aim_comp_range_offset_m = std::atof(argv[++i]);
         else if (a == "--mcu-latency-ms" && i + 1 < argc) cfg.mcu_latency_ms = std::atof(argv[++i]);
+        else if (a == "--aim-comp-json" && i + 1 < argc) cfg.aim_comp_json = argv[++i];
+    }
+
+    // —— 加载外部拟合补偿表 aim_comp.json（tools/fit_aim_comp.py 生成）；缺失/无效则用内置曲线 ——
+    AimCompTable aim_comp_table;
+    bool aim_comp_table_loaded = false;
+    {
+        std::string ac = read_file(cfg.aim_comp_json);
+        if (ac.empty()) ac = read_file("config/aim_comp.json");
+        if (ac.empty()) ac = read_file("aim_comp.json");
+        if (!ac.empty()) {
+            const double sent = 1e300;
+            const double a3 = json_get_number(ac, "a3", sent);
+            const double a2 = json_get_number(ac, "a2", sent);
+            const double a1 = json_get_number(ac, "a1", sent);
+            const double a0 = json_get_number(ac, "a0", sent);
+            const double d_lo = json_get_number(ac, "d_lo", sent);
+            const double d_hi = json_get_number(ac, "d_hi", sent);
+            const bool ok = std::isfinite(a3) && std::isfinite(a2) && std::isfinite(a1) && std::isfinite(a0)
+                         && std::isfinite(d_lo) && std::isfinite(d_hi)
+                         && std::abs(a3) < 1e100 && std::abs(a2) < 1e100
+                         && std::abs(a1) < 1e100 && std::abs(a0) < 1e100
+                         && std::abs(d_lo) < 1e100 && std::abs(d_hi) < 1e100
+                         && d_lo > 0.0 && d_hi > d_lo + 0.2;
+            if (ok) {
+                aim_comp_table.a3 = a3; aim_comp_table.a2 = a2;
+                aim_comp_table.a1 = a1; aim_comp_table.a0 = a0;
+                aim_comp_table.d_lo = d_lo; aim_comp_table.d_hi = d_hi;
+                aim_comp_table_loaded = true;
+                const double en = json_get_number(ac, "enabled", -1);
+                if (en >= 0) cfg.aim_comp_enable = (en != 0);
+                const double sg = json_get_number(ac, "sign", 0);
+                if (sg != 0) cfg.aim_comp_sign = (sg > 0) ? 1.0 : -1.0;
+                const double ro = json_get_number(ac, "range_offset_m", -1);
+                if (ro >= 0) cfg.aim_comp_range_offset_m = ro;
+            } else {
+                std::fprintf(stderr, "[AIM] aim_comp.json 无效/不完整 -> 使用内置曲线\n");
+            }
+        }
     }
 
     std::fprintf(stderr, "[AIM] latency_ms=%.1f predict_lead_scale=%.2f mcu_latency_ms=%.1f v0=%.2f g=%.2f aim_comp=%d sign=%.0f aim_offset_mm=%.1f range_offset=%.3fm fire_tol=%.2f face_min=%.2f\n",
                  cfg.latency_ms, cfg.predict_lead_scale, cfg.mcu_latency_ms, cfg.bullet_v0_mps,
                  cfg.gravity_mps2, cfg.aim_comp_enable ? 1 : 0, cfg.aim_comp_sign, cfg.aim_offset_mm,
                  cfg.aim_comp_range_offset_m, cfg.fire_tol_ratio, cfg.fire_face_min_cos);
+    std::fprintf(stderr, "[AIM] aim_comp source=%s d=[%.2f,%.2f] a3=%.6f a2=%.6f a1=%.6f a0=%.6f\n",
+                 aim_comp_table_loaded ? "json" : "builtin",
+                 aim_comp_table.d_lo, aim_comp_table.d_hi,
+                 aim_comp_table.a3, aim_comp_table.a2, aim_comp_table.a1, aim_comp_table.a0);
 
     // 1. 加载内参
     Mat3 K;
@@ -805,7 +849,8 @@ int main(int argc, char** argv) {
                              cfg.gravity_mps2, cfg.drag_k, 0.0,
                              yaw_delta, pitch_delta, fly_used, range_used,
                              cfg.aim_offset_mm * 1e-3, cfg.aim_comp_enable, cfg.aim_comp_sign,
-                             cfg.aim_comp_range_offset_m)) {
+                             cfg.aim_comp_range_offset_m,
+                             aim_comp_table_loaded ? &aim_comp_table : nullptr)) {
                 Aim aim = aim_for_hud;
                 // 丢目标保护: EKF 里 last_measurement_timestamp 是"最后一次有观测"的帧时刻,
                 // 它距该帧的时间超过 target_lost_s 就不再允许开火(跟踪器本身 LOST_TIMEOUT_S

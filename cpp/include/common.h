@@ -254,4 +254,11 @@ struct Aim {
     int armor_id = 0;
 };
 
+// 实测距离-落点补偿表（来自 aim_comp.json，由 tools/fit_aim_comp.py 生成）
+// f(d) = a3*d^3 + a2*d^2 + a1*d + a0  [cm]，d=炮口→装甲板距离(m)，正=落点偏高
+struct AimCompTable {
+    double a3 = -0.262256, a2 = 1.477767, a1 = -5.528305, a0 = 9.608481;
+    double d_lo = 0.6, d_hi = 5.0;
+};
+
 } // namespace armor

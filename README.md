@@ -62,6 +62,34 @@ ArmorVision/
 | [`视觉上行帧格式_19字节.md`](视觉上行帧格式_19字节.md) | 19 字节上行帧详解 |
 | [`deploy/README.md`](deploy/README.md) | 引擎导出与压测 |
 
+## 落点补偿的自动重拟合（aim_comp.json）
+
+> 解决“电控改一次代码，之前拟合的竖直补偿就失效”的问题：把补偿表从 C++ 里拆出来，由单独脚本每次重启时按数据文件重拟合。
+
+```
+cpp/config/aim_comp_points.csv   ← 实测数据(你维护)     0.6,6.85 / 1.2,4.65 / ... / 5.0,7.0,20.7964
+tools/fit_aim_comp.py            ← 最小二乘拟合(纯 stdlib)  python3 tools/fit_aim_comp.py
+cpp/config/aim_comp.json         ← 导出给主程序读的系数/flags
+armor_vision                     ← 启动时读取 aim_comp.json；缺失/无效则回退内置曲线
+```
+
+**systemd**（`ExecStartPre`，每次 `systemctl restart armor_vision` 都会自动重拟合）：
+
+```ini
+ExecStartPre=-/usr/bin/python3 /home/jyu/ArmorVision_gitee/tools/fit_aim_comp.py \
+    --data /home/jyu/ArmorVision_gitee/cpp/config/aim_comp_points.csv \
+    --out  /home/jyu/ArmorVision_gitee/cpp/config/aim_comp.json
+```
+
+**CSV 列**：`distance_m, height_cm[, applied_comp_cm]`
+- `distance_m`：炮口→装甲板距离（m）
+- `height_cm`：观测落点高度（cm，相对装甲中心水平面，**+ = 偏高**）
+- `applied_comp_cm`（可选）：测量时程序已经抬高的量（cm，+ = 抬高）；填了则 `原始落点高度 = height_cm − applied_comp_cm`（可直接录“补偿开着测到的残差”）
+
+**JSON 字段**（平铺数字，主程序用现有精简解析器读）：`a3,a2,a1,a0`（f(d)=Σai d^i，cm，d=炮口距离）、`d_lo,d_hi`（区间外按端点斜率线性外推）、`range_offset_m`（枪口前伸量 0.645）、`sign`（+1：数据正=偏高需要压低）、`enabled`、`r2`、`max_err_cm`、`n_points`。**JSON 加载成功后 `enabled/sign/range_offset_m` 会覆盖 params.json 的同名项**；CLI `--aim-comp-json <path>` 可换文件；JSON 缺失/非法时回退到 `aim.cpp` 内置曲线（日志 `[AIM] aim_comp source=builtin`），成功时日志 `[AIM] aim_comp source=json d=[..] a3=..`。
+
+**电控改代码后的流程**：改/量新数据 → 把点写进 `aim_comp_points.csv`（或先关补偿测原始点）→ `sudo systemctl restart armor_vision`（自动重拟合+重启）或手动跑一次脚本。注意：**只改代码不换数据，重拟合结果不会变**——必须重新测落点；拟合脚本会打印每点残差与 R²，R² 明显变差说明数据/条件有问题。
+
 ## 本分支相对 Gitee `main`（fbaf2ef）的本地补丁（Orin Nano 实机）
 
 > 都直接改在 Gitee 代码上，Gitee 上游没有；改动很小、位置明确，方便回退或合并给上游。
@@ -78,6 +106,7 @@ ArmorVision/
 | `cpp/include/aim.h`、`cpp/src/aim.cpp`、`cpp/src/main.cpp`、`cpp/config/params.json` | **实测距离-落点补偿（`aim_comp_enable` 默认开 / `aim_comp_sign` 默认 +1 / `aim_comp_range_offset_m` 默认 0.645）**：炮口正对装甲、无弹道重力时实测/反推的原始落点高度：0.6/1.2/1.8/2.4/3.0/3.6/5.0 m → 6.85/4.65/2.50/1.35/0.00/-4.00/-13.80 cm（正=偏高；5.0m 点：旧补偿查表 d=5.0 抬高 20.80cm 后实测 +7cm，反推原始 -13.80cm；旧 5.4→-29.10 来自更早两次残差反推，与本次直接测量矛盾，已剔除）；三次拟合 `f(d) = -0.262256d³ + 1.477767d² - 5.528305d + 9.608481` [cm]（R²=0.9959，最大残差 0.76cm），瞄准点抬高 `-f(d)`；区间外按端点斜率线性外推（<0.6: -4.04cm/m，>5.0: -10.42cm/m）；查表距离 = EKF原点到目标距离 − 枪口前伸量(0.645m) | 关闭：`--no-aim-comp` / `aim_comp_enable: 0`；符号相反改 `aim_comp_sign: -1`。板上验证：3m 处补偿 pitch 增量 +0.1446°（理论 +0.1447°，f(3m)=-0.757cm） |
 | `cpp/src/main.cpp`、`cpp/config/params.json` | **预测超前量缩放 `predict_lead_scale`**（当前 1.0；`--predict-lead-scale S` 可调）：`latency_s = (帧龄 + latency_ms) × S` 传给 `aim_pipeline`（飞行时间不缩放）；启动时打印 `[AIM] latency_ms=… predict_lead_scale=… v0=… aim_comp=… sign=… aim_offset_mm=…` | 目标运动预测超前过大/过头时压低（当前 1.0：有效超前 ~24~28ms（再+mcu 5ms））；S=0 等价于不超前，S=1 恢复原值 |
 | `cpp/include/common.h`、`cpp/src/main.cpp`、`cpp/config/params.json` | **方案1：飞行时间超前**：`bullet_v0_mps=18.01` + 新增 `gravity_mps2=0.0`（关闭重力项，只让 `fly = d/v0` 参与预测；5m 处 fly≈278ms）；竖直仍用已有实测补偿，避免重力双重补偿；启动日志 `v0=18.01 g=0.00`、HUD TX `fly=…ms`。**方案2：距离自适应开火门限**：在 `fire_decision`(固定2°)之外再 AND：`|yaw|≤atan(0.35×ARMOR_PLATE_WIDTH_M/d)`、`|pitch|≤atan(0.35×ARMOR_PLATE_HEIGHT_M/d)`；新增 `fire_tol_ratio=0.35`、`fire_face_min_cos=0.6`（预测命中时刻 板法线·弹道 cos 门限）；FireArbiter 去抖 `8/6 → 3/2` 帧；CLI `--gravity`/`--fire-tol-ratio`/`--fire-face-min` | 5m 旋转靶(0.4rev/s) 飞行 0.28s 靶转 ~40°、切向 ~19cm，之前 v0=0 没补飞行时间；固定 2° 门限在 5m 允许偏 ~17cm。ARMOR_PLATE_WIDTH_M=0.135/HEIGHT=0.125 可按考核靶尺寸改；若改回重力需重拟合竖直经验项 |
+| `tools/fit_aim_comp.py`、`cpp/config/aim_comp_points.csv`、`cpp/config/aim_comp.json`、`cpp/include/common.h`、`cpp/include/aim.h`、`cpp/src/aim.cpp`、`cpp/src/main.cpp` | **外部化落点补偿表 + 每次重启自动重拟合**：拟合脚本读 CSV 做三次最小二乘（纯 Python 无依赖），平铺 JSON 输出 a3..a0/d_lo/d_hi/sign/range_offset_m/enabled；`common.h` 新增 `AimCompTable`，`aim_pipeline` 增加 `comp_table` 参数；main 启动读 `cpp/config/aim_comp.json`（缺失/非法回退内置；JSON 的 enabled/sign/range_offset_m 覆盖 params），启动日志 `[AIM] aim_comp source=json/builtin ...`；systemd 增加 `ExecStartPre=-python3 tools/fit_aim_comp.py` | 电控改代码后旧竖直拟合失效 → 以后只需改 `aim_comp_points.csv` 并重启，自动重拟合+加载，无需重编译；数据必须重新测，否则曲线不变。验证：Jetson 上脚本输出与本地一致 (a3=-0.262256...), 重启后日志 `source=json` 且 mtime 更新 |
 
 实机注意（踩过的坑）：
 - 编译必须 `-DHAVE_MVS_SDK=ON`（该选项默认 OFF → 编出无海康相机支持的版本，运行时报 “OpenCV 打开相机失败(无 MVS SDK)”）
