@@ -87,7 +87,6 @@ bool StreamServer::start(int port, int max_width, int quality) {
 
 void StreamServer::publish(const cv::Mat& bgr) {
     if (!running_.load() || bgr.empty()) return;
-    if (client_count_.load() <= 0) return;
     {
         std::lock_guard<std::mutex> lk(mtx_);
         pending_ = bgr;          // 浅拷贝, 覆盖上一帧未编码的旧图(最新帧优先)
@@ -99,7 +98,6 @@ void StreamServer::publish(const cv::Mat& bgr) {
 
 void StreamServer::publish(const cv::Mat& bgr, const HudSnapshot& hud) {
     if (!running_.load() || bgr.empty()) return;
-    if (client_count_.load() <= 0) return;
     {
         std::lock_guard<std::mutex> lk(mtx_);
         pending_ = bgr;
@@ -170,7 +168,6 @@ void StreamServer::encode_loop() {
             has_pending_ = false;
             hud = pending_hud_;
         }
-        if (client_count_.load() <= 0) continue;   // 最后一刻没客户端了, 跳过 JPEG(省 CPU)
         std::vector<uchar> jpg = encode(img, &hud);
         {
             static std::atomic<int> dbg{0};

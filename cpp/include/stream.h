@@ -66,7 +66,7 @@ public:
     void close();
 
     bool running() const { return running_.load(); }
-    // 是否有客户端在看流(0 时 publish 直接返回, 主线程连工作副本都不用拷)
+    // 当前在线客户端数(编码不再按 0 客户端跳过, 仅用于状态查询)
     bool has_clients() const { return client_count_.load() > 0; }
 
 private:

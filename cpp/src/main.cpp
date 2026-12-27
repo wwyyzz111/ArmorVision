@@ -778,8 +778,8 @@ int main(int argc, char** argv) {
         // 绘图/推流会原地改像素, 而取流线程下一刻可能复用相机缓冲 -> 仅在此处拷一份工作副本。
         // 推流也只在需要时(每 stream_every 帧)才 clone, 平时推流若没客户端也不拷。
         auto tdraw = tick();
-        // 没客户端在看流时不做任何推流工作(不拷工作副本、不造 HUD 快照): 1440 帧 copyTo 0.7ms 白花
-        const bool do_publish = stream.running() && stream.has_clients() && cfg.stream_every >= 0 &&
+        // 推流节流只按 stream_every；不再因为“没有客户端”跳过编码
+        const bool do_publish = stream.running() && cfg.stream_every >= 0 &&
                                 (cfg.stream_every == 0 || (frames_done % cfg.stream_every) == 0);
         const bool need_draw = (cfg.enable_hud && do_publish) || cfg.show;
         if (need_draw || do_publish) {

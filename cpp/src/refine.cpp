@@ -280,38 +280,13 @@ static void refine_impl(const cv::Mat& frame,
         return;
     }
 
-    // 2026-12 大 ROI 降采样: 大框(如 310x496)在 1440x1080 上 ROI 达 394x642,
-    //   ARM 上单核 refine 要 21ms。ROI 长边 > 256px 时先 resize 0.5 再走同一套
-    //   4 路流程, MIN_CONTOUR_AREA_PX 按 scale^2 同比缩放(否则 60px 阈值在缩小
-    //   后会滤掉正常轮廓), 角点最后 /scale 映射回原图。
-    //   实测(真实样本): method/cost 完全一致, 角点差 <=2px(相对 620px 对角线 0.3%),
-    //   耗时 58.6ms -> 6.0ms。小框(<=256px)不缩放, 保持与原版逐位一致。
-    const int roi_w = x1 - x0, roi_h = y1 - y0;
-    const int roi_long = std::max(roi_w, roi_h);
-    double scale = 1.0;
-    if (roi_long > 256) {
-        scale = 0.5;
-        if (roi_long > 512) scale = 0.25;
-    }
-
     RefineWork& w = t_work;
-    if (scale < 0.999) {
-        cv::Mat roi_bgr = frame(cv::Rect(x0, y0, roi_w, roi_h));
-        cv::Mat roi_small;
-        cv::resize(roi_bgr, roi_small,
-                   cv::Size((int)std::lround(roi_w * scale),
-                            (int)std::lround(roi_h * scale)),
-                   0, 0, cv::INTER_AREA);
-        bgr2gray_roi(roi_small, w.gray);
-    } else {
-        bgr2gray_roi(frame(cv::Rect(x0, y0, roi_w, roi_h)), w.gray);
-    }
+    bgr2gray_roi(frame(cv::Rect(x0, y0, x1 - x0, y1 - y0)), w.gray);
 
     std::array<cv::Point2f, 4> reference;
     for (int i = 0; i < 4; ++i)
-        reference[i] = cv::Point2f((corners[i].x - x0) * scale,
-                                   (corners[i].y - y0) * scale);
-    const double min_area = MIN_CONTOUR_AREA_PX * scale * scale;
+        reference[i] = cv::Point2f(corners[i].x - x0, corners[i].y - y0);
+    const double min_area = MIN_CONTOUR_AREA_PX;
 
     const int side = std::min(w.gray.rows, w.gray.cols) / 4;
     const int block = std::min(51, std::max(11, side)) | 1;
@@ -352,8 +327,8 @@ static void refine_impl(const cv::Mat& frame,
 
     out.resize(4);
     for (int i = 0; i < 4; ++i)
-        out[i] = cv::Point2f(best.quad[i].x / scale + x0,
-                             best.quad[i].y / scale + y0);
+        out[i] = cv::Point2f(best.quad[i].x + x0,
+                             best.quad[i].y + y0);
     order_corners(out);
 }
 
