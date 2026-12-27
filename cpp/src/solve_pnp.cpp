@@ -171,11 +171,15 @@ PnPSolution solve_armor(const std::vector<cv::Point2f>& image_points) {
         Vec3 translation = translation_pinv * rhs;
 
         // 重投影误差
+        // 注意: m = K·R·P 是像素单位, translation = t 是米单位,
+        // 要得到 K(RP+t) 必须用 K·t(像素), 不能直接 m + t(像素+米, 单位错)。
+        // Python 里 homogeneous = YAW_PROJECTED + pinv@rhs, 其中 pinv@rhs = K·t。
+        Vec3 Kt = intr.K * translation;
         double sum_err = 0;
         bool depth_pos = true;
         for (int i = 0; i < 4; ++i) {
             Vec3 m = table.projected[k][i];
-            Vec3 h = m + translation;  // K(RP + t)
+            Vec3 h = m + Kt;  // K(RP + t)
             double depth = h[2];
             if (depth <= 0.0) { depth_pos = false; break; }
             double px = h[0] / depth, py = h[1] / depth;
