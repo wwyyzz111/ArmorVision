@@ -126,35 +126,84 @@ bool angle_delta_from_imu_reference_predict(const TrackResult& track,
                         fly_time_used, range_m);
 }
 
-// 空气阻力下坠补偿: 弹丸水平飞行 x = v0*cosθ*t, 竖直 dy = 0.5*g*t^2 + (1/3)*k*v0*t^3 (近似,
-// 阻力线性模型; k 射程/初速标定, 0 退化为纯重力)。返回下坠距离(米, 向下为正)。
-static double ballistic_drop(double horiz_m, double fly_s, double v0_mps,
-                             double gravity_mps2, double drag_k) {
-    double dy = 0.5 * gravity_mps2 * fly_s * fly_s;
-    if (drag_k > 0.0 && v0_mps > 0.0)
-        dy += (1.0 / 3.0) * drag_k * v0_mps * fly_s * fly_s * fly_s;
-    return dy;
+// 二维二次阻力弹道: 从枪口水平发射 (x=0,y=0,vx=v0,vy=0), 用 RK4 积分到水平距离 horiz。
+// 与 Air-0000/rm-vision 的 2D RK4 模型一致:
+//   dx/dt=vx, dy/dt=vy
+//   dvx/dt=-k*|v|*vx, dvy/dt=-g-k*|v|*vy, k=ρCdA/(2m)
+// 返回下坠 drop=-y (米, 向下为正) 和飞行时间。k=0 时退化为纯重力。
+struct BallisticHorizontalResult {
+    double drop_m;
+    double fly_s;
+};
+static BallisticHorizontalResult ballistic_horizontal(double horiz_m, double v0_mps,
+                                                      double gravity_mps2, double drag_k) {
+    BallisticHorizontalResult out{0.0, 0.0};
+    if (!(v0_mps > 0.0) || !(horiz_m > 0.0) || !std::isfinite(horiz_m)) return out;
+    if (!(gravity_mps2 > 0.0) && !(drag_k > 0.0)) {
+        out.fly_s = horiz_m / v0_mps;
+        return out;
+    }
+    const double dt = 5e-4;
+    const double max_t = 3.0;
+    double x = 0.0, y = 0.0, vx = v0_mps, vy = 0.0, t = 0.0;
+    auto accel = [gravity_mps2, drag_k](double sx, double sy, double& ax, double& ay) {
+        const double v = std::sqrt(sx * sx + sy * sy);
+        ax = -drag_k * v * sx;
+        ay = -gravity_mps2 - drag_k * v * sy;
+    };
+    while (t < max_t) {
+        double k1x = vx, k1y = vy, k1vx, k1vy;
+        accel(vx, vy, k1vx, k1vy);
+        double x2 = vx + 0.5 * dt * k1vx, y2 = vy + 0.5 * dt * k1vy, k2vx, k2vy;
+        accel(x2, y2, k2vx, k2vy);
+        double x3 = vx + 0.5 * dt * k2vx, y3 = vy + 0.5 * dt * k2vy, k3vx, k3vy;
+        accel(x3, y3, k3vx, k3vy);
+        double x4 = vx + dt * k3vx, y4 = vy + dt * k3vy, k4vx, k4vy;
+        accel(x4, y4, k4vx, k4vy);
+        double k2x = x2, k2y = y2, k3x = x3, k3y = y3, k4x = x4, k4y = y4;
+        double xn = x + dt / 6.0 * (k1x + 2.0 * k2x + 2.0 * k3x + k4x);
+        double yn = y + dt / 6.0 * (k1y + 2.0 * k2y + 2.0 * k3y + k4y);
+        double vxn = vx + dt / 6.0 * (k1vx + 2.0 * k2vx + 2.0 * k3vx + k4vx);
+        double vyn = vy + dt / 6.0 * (k1vy + 2.0 * k2vy + 2.0 * k3vy + k4vy);
+        if (xn >= horiz_m) {
+            const double dx = xn - x;
+            const double frac = dx > 1e-12 ? (horiz_m - x) / dx : 1.0;
+            const double y_hit = y + frac * (yn - y);
+            out.drop_m = std::max(0.0, -y_hit);
+            out.fly_s = t + frac * dt;
+            return out;
+        }
+        x = xn; y = yn; vx = vxn; vy = vyn; t += dt;
+    }
+    out.drop_m = std::max(0.0, -y);
+    out.fly_s = t;
+    return out;
 }
 
 // ============================================================================
-//  实测落点高度(炮口正对装甲、无弹道补偿时)与目标距离的拟合:
+//  2026-12-27: 改为物理弹道后的“竖直零点残余 Z”表:
+//    原始无补偿落点 raw + 物理下坠 drop( v0=18.01, g=9.81, k=0.0206 ) = Z
+//    数据: 0.6->7.3989, 1.2->6.8639, 1.8->7.5230, 2.4->10.3548,
+//          3.0->14.1887, 3.6->16.6049, 5.0->26.7443 cm
+//    代码先按物理模型抬高 drop, 再用本表修正零点残余 Z (target_z -= drop - Z)
+//  旧表为“无弹道补偿时的原始落点高度”:
 //    数据 (距离 m -> 落点相对装甲板中心水平面的高度 cm, 正=偏高):
 //      0.6 -> 6.85, 1.2 -> 4.65, 1.8 -> 2.50, 2.4 -> 1.35, 3.0 -> 0.00, 3.6 -> -4.00
 //      5.0 -> -13.80  (在旧补偿(查表 d=5.0: f=-20.80cm -> 抬高 20.80cm)下实测落点 +7cm 偏高
 //                      => 原始落点 = 7 - 20.80 = -13.80cm; 旧 5.4->-29.10 来自更早两次残差反推,
 //                      与本次直接测量矛盾, 已从拟合中剔除)
-//    三次最小二乘拟合 (R^2 = 0.9959, 最大残差 0.76cm):
-//      f(d) = -0.262256 d^3 + 1.477767 d^2 - 5.528305 d + 9.608481   [cm]
+//    三次最小二乘拟合 (R^2 = 0.9962, 最大残差 0.76cm):
+//      f(d) = -0.239109 d^3 + 2.981615 d^2 - 5.517216 d + 9.604082   [cm]
 //    区间外按端点斜率线性外推(避免三次多项式远处的病态外推)。
 //  注意: 上面的 d 是“炮口→装甲板”距离; 代码里传入的 d 必须先减去炮口前伸量
 //        aim_comp_range_offset_m (EKF原点到炮口约 0.645m)。
-//  返回值: 把瞄准点抬高多少米 (正=抬高)。落点偏高(f>0) -> 需要压低 -> 返回负值。
+//  返回值: 把瞄准点抬高多少米 (正=抬高)。零点残余偏高(f>0) -> 需要压低 -> 返回负值。
 // ============================================================================
 static double aim_height_compensation_m(double d_m, const AimCompTable* t) {
-    const double a3 = t ? t->a3 : -0.262256;
-    const double a2 = t ? t->a2 : 1.477767;
-    const double a1 = t ? t->a1 : -5.528305;
-    const double a0 = t ? t->a0 : 9.608481;
+    const double a3 = t ? t->a3 : -0.239109;
+    const double a2 = t ? t->a2 : 2.981615;
+    const double a1 = t ? t->a1 : -5.517216;
+    const double a0 = t ? t->a0 : 9.604082;
     const double d_lo = t ? t->d_lo : 0.6, d_hi = t ? t->d_hi : 5.0;
     auto f = [a3, a2, a1, a0](double d) {
         return ((a3 * d + a2) * d + a1) * d + a0;
@@ -199,11 +248,13 @@ bool aim_pipeline(const TrackResult& track, const ArmorTracker& tracker,
             // 不是"飞到 dt 点后还打原来那块板"
             target = tracker.predict_anchor_plate(lat + fly);
             double horiz = std::hypot(target[0], target[1]);
-            double drop = ballistic_drop(horiz, fly, v0_mps, gravity_mps2, drag_k);
+            BallisticHorizontalResult ball =
+                ballistic_horizontal(horiz, v0_mps, gravity_mps2, drag_k);
+            double drop = ball.drop_m;
             // EKF 系 z 向下为正; 子弹会下坠 drop -> 要命中目标, 瞄准点必须抬高 drop,
             // 即 z(向下) 减去 drop。 (Gitee 原实现写成 += drop, 会瞄得更低, 已修正)
             target[2] -= drop;
-            double t_new = std::sqrt(horiz * horiz + drop * drop) / v0_mps;
+            double t_new = ball.fly_s;
             t_new = std::max(t_new, dt_floor);
             if (std::abs(t_new - fly) < 1e-4) { fly = t_new; break; }
             fly = t_new;

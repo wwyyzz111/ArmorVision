@@ -367,10 +367,11 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::fprintf(stderr, "[AIM] latency_ms=%.1f predict_lead_scale=%.2f mcu_latency_ms=%.1f v0=%.2f g=%.2f aim_comp=%d sign=%.0f aim_offset_mm=%.1f range_offset=%.3fm fire_tol=%.2f face_min=%.2f\n",
+    std::fprintf(stderr, "[AIM] latency_ms=%.1f predict_lead_scale=%.2f mcu_latency_ms=%.1f v0=%.2f g=%.2f drag_k=%.4f aim_comp=%d sign=%.0f aim_offset_mm=%.1f range_offset=%.3fm fire_tol=%.2f face_min=%.2f\n",
                  cfg.latency_ms, cfg.predict_lead_scale, cfg.mcu_latency_ms, cfg.bullet_v0_mps,
-                 cfg.gravity_mps2, cfg.aim_comp_enable ? 1 : 0, cfg.aim_comp_sign, cfg.aim_offset_mm,
-                 cfg.aim_comp_range_offset_m, cfg.fire_tol_ratio, cfg.fire_face_min_cos);
+                 cfg.gravity_mps2, cfg.drag_k, cfg.aim_comp_enable ? 1 : 0, cfg.aim_comp_sign,
+                 cfg.aim_offset_mm, cfg.aim_comp_range_offset_m, cfg.fire_tol_ratio,
+                 cfg.fire_face_min_cos);
     std::fprintf(stderr, "[AIM] aim_comp source=%s d=[%.2f,%.2f] a3=%.6f a2=%.6f a1=%.6f a0=%.6f\n",
                  aim_comp_table_loaded ? "json" : "builtin",
                  aim_comp_table.d_lo, aim_comp_table.d_hi,
