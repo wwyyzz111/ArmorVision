@@ -78,9 +78,9 @@ constexpr double MIN_QUAD_AREA_PX    = 200.0;
 // ============================================================================
 constexpr double DIGIT_WIDTH_M   = 0.070;
 constexpr double DIGIT_HEIGHT_M  = 0.105;
-// 小装甲板外形尺寸(只用于开火命中窗口/面朝门限, 不参与 PnP; 若考核靶尺寸不同改这里)
-constexpr double ARMOR_PLATE_WIDTH_M  = 0.135;
-constexpr double ARMOR_PLATE_HEIGHT_M = 0.125;
+// 小装甲板外形尺寸(只用于开火命中窗口/面朝门限, 不参与 PnP; 2026-12-27 实测 宽140mm 高120mm)
+constexpr double ARMOR_PLATE_WIDTH_M  = 0.140;
+constexpr double ARMOR_PLATE_HEIGHT_M = 0.120;
 constexpr int    ARMOR_NUM       = 4;
 constexpr double DEFAULT_ARMOR_RADIUS = 0.30;
 constexpr double ARMOR_PITCH_DEG = 15.0;

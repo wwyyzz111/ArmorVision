@@ -80,8 +80,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="拟合落点竖直补偿并导出 aim_comp.json")
     ap.add_argument("--data", default="cpp/config/aim_comp_points.csv")
     ap.add_argument("--out", default="cpp/config/aim_comp.json")
-    ap.add_argument("--range-offset-m", type=float, default=0.645,
-                    help="枪口前伸量: 查表 d = EKF距离 - 该值 (默认 0.645)")
+    ap.add_argument("--range-offset-m", type=float, default=0.0,
+                    help="枪口前伸量: 查表 d = EKF距离 - 该值 (默认 0; 2026-12-27 改)")
     ap.add_argument("--sign", type=int, default=1, choices=(1, -1),
                     help="+1: 数据里 + = 落点偏高(需压低瞄准); -1 则相反")
     ap.add_argument("--enabled", type=int, default=1, choices=(0, 1))
