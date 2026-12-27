@@ -8,6 +8,41 @@
 
 namespace armor {
 
+// 纯重力弹道解算（参考 Tongji SuperPower tools/trajectory.cpp，MIT）：
+// h 为相对枪口/云台原点的高度，向上为正；返回抬头为正的 pitch 与飞行时间。
+static bool gravity_pitch(double d, double h, double v0, double g,
+                          double& pitch, double& fly_time) {
+    if (!(v0 > 1e-6) || !(g > 0.0) || !(d > 1e-6) ||
+        !std::isfinite(d) || !std::isfinite(h))
+        return false;
+    const double a = g * d * d / (2.0 * v0 * v0);
+    const double b = -d;
+    const double c = a + h;
+    const double delta = b * b - 4.0 * a * c;
+    if (!(delta >= 0.0)) return false;
+
+    const double s = std::sqrt(delta);
+    const double tan1 = (-b + s) / (2.0 * a);
+    const double tan2 = (-b - s) / (2.0 * a);
+    const double p1 = std::atan(tan1);
+    const double p2 = std::atan(tan2);
+    const double c1 = std::cos(p1);
+    const double c2 = std::cos(p2);
+    if (c1 <= 1e-9 || c2 <= 1e-9) return false;
+    const double t1 = d / (v0 * c1);
+    const double t2 = d / (v0 * c2);
+    if (!std::isfinite(t1) || !std::isfinite(t2)) return false;
+    if (t1 <= t2) { pitch = p1; fly_time = t1; }
+    else          { pitch = p2; fly_time = t2; }
+    return std::isfinite(pitch) && std::isfinite(fly_time);
+}
+
+static double aim_pitch_rad(double d, double h, double v0, double g) {
+    double pitch = 0.0, fly_time = 0.0;
+    if (gravity_pitch(d, h, v0, g, pitch, fly_time)) return pitch;
+    return std::atan2(h, std::max(d, 1e-9));  // 无初速/不可解时退回几何瞄准
+}
+
 void imu_transform_to_ref(const std::array<double, 4>& q,
                           const Mat3& R_cam2chip, const Vec3& t_cam2chip,
                           Mat3& rotation, Vec3& translation) {
@@ -26,7 +61,8 @@ void imu_transform_to_ref(const std::array<double, 4>& q,
     translation = local_from_chip * chip_to_ref * t_cam2chip;
 }
 
-Aim aim_from_result(const TrackResult& track, int armor_id) {
+Aim aim_from_result(const TrackResult& track, int armor_id,
+                    double v0_mps, double gravity_mps2) {
     Aim aim;
     if (armor_id < 0) armor_id = track.matched_id;
 
@@ -44,7 +80,8 @@ Aim aim_from_result(const TrackResult& track, int armor_id) {
     aim.valid = true;
     aim.armor_id = armor_id;
     aim.yaw_deg = std::atan2(y, x) * RAD2DEG;
-    aim.pitch_deg = std::atan2(-z, std::max(horizontal, 1e-6)) * RAD2DEG;
+    // EKF z 向下为正；弹道公式 h 向上为正
+    aim.pitch_deg = aim_pitch_rad(horizontal, -z, v0_mps, gravity_mps2) * RAD2DEG;
     aim.distance_m = horizontal;
 
     // 标准差投影
@@ -77,14 +114,16 @@ Aim aim_from_result(const TrackResult& track, int armor_id) {
 
 bool angle_delta_from_imu_reference(const TrackResult& track,
                                     const std::array<double, 4>& q,
-                                    int armor_id, double& yaw_delta, double& pitch_delta) {
+                                    int armor_id, double& yaw_delta, double& pitch_delta,
+                                    double v0_mps, double gravity_mps2) {
     if (armor_id < 0) armor_id = track.matched_id;
     const Vec3& target = track.plates[armor_id].t;
     for (int i = 0; i < 3; ++i)
         if (!std::isfinite(target[i])) return false;
 
     double target_yaw = std::atan2(target[1], target[0]);
-    double target_pitch = std::atan2(-target[2], std::max(std::hypot(target[0], target[1]), 1e-9));
+    double target_pitch = aim_pitch_rad(std::hypot(target[0], target[1]),
+                                        -target[2], v0_mps, gravity_mps2);
 
     Mat3 rotation = quat_to_R(q[0], q[1], q[2], q[3]);
     // chip +X forward -> EKF (forward, right, down)

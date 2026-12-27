@@ -18,7 +18,8 @@
   "threads": 0,
   "stream_every": 3,
   "enable_hud": 1,
-  "bullet_v0_mps": 0,
+  "bullet_v0_mps": 18.01,
+  "gravity_mps2": 9.81,
   "latency_ms": 10,
   "drag_k": 0,
   "target_lost_s": 0.25

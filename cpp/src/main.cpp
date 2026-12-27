@@ -255,8 +255,10 @@ int main(int argc, char** argv) {
             v = json_get_number(pj, "imu_fresh_max_age", -1);
             if (v > 0) cfg.imu_fresh_max_age = v;
             // —— 预测瞄准/弹道(可被 params.json 覆盖, 命令行优先级更高) ——
-            v = json_get_number(pj, "bullet_v0_mps", -1);
-            if (v >= 0) cfg.bullet_v0_mps = v;
+    v = json_get_number(pj, "bullet_v0_mps", -1);
+    if (v >= 0) cfg.bullet_v0_mps = v;
+    v = json_get_number(pj, "gravity_mps2", -1);
+    if (v > 0) cfg.gravity_mps2 = v;
             v = json_get_number(pj, "latency_ms", -1);
             if (v >= 0) cfg.latency_ms = v;
             v = json_get_number(pj, "drag_k", -1);
@@ -729,14 +731,15 @@ int main(int argc, char** argv) {
         Aim aim_for_hud;
         bool has_aim = false;
         if (track) {
-            aim_for_hud = aim_from_result(*track);
+            aim_for_hud = aim_from_result(*track, -1, cfg.bullet_v0_mps, cfg.gravity_mps2);
             has_aim = true;
         }
         if (track && has_quat && imu_ok && imu.is_fresh(cfg.imu_fresh_max_age)) {
             double yaw_delta, pitch_delta, fly_used = 0.0, range_used = 0.0;
             const double frame_age = std::max(0.0, monotonic_seconds() - timestamp);
             // 使用 ac79e8d/main 的 EKF 瞄准逻辑：只基于当前 EKF 瞄准板，不做 anchor 未来外推
-            if (angle_delta_from_imu_reference(*track, latest_quat, -1, yaw_delta, pitch_delta)) {
+            if (angle_delta_from_imu_reference(*track, latest_quat, -1, yaw_delta, pitch_delta,
+                                               cfg.bullet_v0_mps, cfg.gravity_mps2)) {
                 Aim aim = aim_for_hud;
                 range_used = aim_for_hud.distance_m;
                 const double obs_age = std::max(0.0, timestamp - tracker.last_measurement_time());

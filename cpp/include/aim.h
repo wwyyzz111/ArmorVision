@@ -18,13 +18,15 @@ void imu_transform_to_ref(const std::array<double, 4>& q,
 
 // 从跟踪结果生成瞄准量(含标准差与 trusted)
 // 对应 aim_from_result()
-Aim aim_from_result(const TrackResult& track, int armor_id = -1);
+Aim aim_from_result(const TrackResult& track, int armor_id = -1,
+                    double v0_mps = 0.0, double gravity_mps2 = 9.80665);
 
 // 目标 yaw/pitch 增量(相对当前 IMU 姿态)
 // 对应 angle_delta_from_imu_reference()
 bool angle_delta_from_imu_reference(const TrackResult& track,
                                     const std::array<double, 4>& q,
-                                    int armor_id, double& yaw_delta, double& pitch_delta);
+                                    int armor_id, double& yaw_delta, double& pitch_delta,
+                                    double v0_mps = 0.0, double gravity_mps2 = 9.80665);
 
 // 开火裁决器(去抖)
 class FireArbiter {
