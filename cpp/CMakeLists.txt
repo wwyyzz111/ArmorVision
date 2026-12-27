@@ -20,7 +20,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 # CUDA 标准: C++17。CMake 3.16(Jetson 自带) 不支持 CUDA17 dialect，
 # 改为显式传 -std=c++17 给 nvcc(CUDA 11 支持 C++17)。
 # 架构: Xavier NX = Volta(sm_72)。
-set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -std=c++17 -gencode arch=compute_72,code=sm_72")
+set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -std=c++17 -gencode arch=compute_72,code=sm_72 -gencode arch=compute_87,code=sm_87")
 
 if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)

@@ -26,41 +26,6 @@ bool angle_delta_from_imu_reference(const TrackResult& track,
                                     const std::array<double, 4>& q,
                                     int armor_id, double& yaw_delta, double& pitch_delta);
 
-// 预测瞄准: 帧龄补偿 + (可选)弹丸飞行时间 + 重力下坠, 输出相对当前 IMU 姿态的 yaw/pitch 增量
-//  v0_mps <= 0 时退化为「只补帧龄/处理延迟」的匀速预测
-bool angle_delta_from_imu_reference_predict(const TrackResult& track,
-                                            const ArmorTracker* tracker,
-                                            double v0_mps, double fly_time_override_s,
-                                            double latency_s, double gravity_mps2,
-                                            const std::array<double, 4>& q,
-                                            int armor_id,
-                                            double& yaw_delta, double& pitch_delta,
-                                            double& fly_time_used);
-
-// 完整瞄准管线(步兵场景):
-//   帧龄/处理延迟 + 弹丸飞行时间(迭代) + 重力/空气阻力下坠 → 目标未来命中点
-//   → 相对当前 IMU 姿态的 yaw/pitch 增量
-// 返回值: 是否得到有效瞄准
-// 说明:
-//   - 目标位置 = tracker->predict_position(-1, lat + fly) (锚点=本帧观测板, 角速度圆弧外推)
-//   - >5m 时用空气阻力模型(drag_k > 0), 否则纯重力
-//   - fire 判定用的 aim 量由调用方按需从 TrackResult 生成(见 main.cpp)
-bool aim_pipeline(const TrackResult& track, const ArmorTracker& tracker,
-                  const std::array<double, 4>& quat,
-                  double latency_s, double v0_mps, double gravity_mps2,
-                  double drag_k, double target_dt_floor_s,
-                  double& yaw_delta, double& pitch_delta,
-                  double& fly_time_used, double& range_m);
-// 兼容旧接口(只补帧龄/处理延迟 + 可选弹道), 内部转调 aim_pipeline
-bool angle_delta_from_imu_reference_predict(const TrackResult& track,
-                                            const ArmorTracker* tracker,
-                                            double v0_mps, double fly_time_override_s,
-                                            double latency_s, double gravity_mps2,
-                                            const std::array<double, 4>& q,
-                                            int armor_id,
-                                            double& yaw_delta, double& pitch_delta,
-                                            double& fly_time_used);
-
 // 开火裁决器(去抖)
 class FireArbiter {
 public:

@@ -734,16 +734,11 @@ int main(int argc, char** argv) {
         }
         if (track && has_quat && imu_ok && imu.is_fresh(cfg.imu_fresh_max_age)) {
             double yaw_delta, pitch_delta, fly_used = 0.0, range_used = 0.0;
-            // 帧龄 = 当前单调时钟 - 该帧时间戳; 帧龄 + 固定处理延迟 + 弹丸飞行时间 统一进预测
             const double frame_age = std::max(0.0, monotonic_seconds() - timestamp);
-            const double latency_s = frame_age + cfg.latency_ms * 1e-3;
-            if (aim_pipeline(*track, tracker, latest_quat, latency_s, cfg.bullet_v0_mps,
-                             cfg.gravity_mps2, cfg.drag_k, 0.0,
-                             yaw_delta, pitch_delta, fly_used, range_used)) {
+            // 使用 ac79e8d/main 的 EKF 瞄准逻辑：只基于当前 EKF 瞄准板，不做 anchor 未来外推
+            if (angle_delta_from_imu_reference(*track, latest_quat, -1, yaw_delta, pitch_delta)) {
                 Aim aim = aim_for_hud;
-                // 丢目标保护: EKF 里 last_measurement_timestamp 是"最后一次有观测"的帧时刻,
-                // 它距该帧的时间超过 target_lost_s 就不再允许开火(跟踪器本身 LOST_TIMEOUT_S
-                // 是 0.3s 才 reset, 这段窗口里 track 还在但已经不新鲜了)
+                range_used = aim_for_hud.distance_m;
                 const double obs_age = std::max(0.0, timestamp - tracker.last_measurement_time());
                 const bool target_fresh = obs_age < cfg.target_lost_s;
                 bool should_fire = target_fresh && fire_decision(aim, yaw_delta, pitch_delta);

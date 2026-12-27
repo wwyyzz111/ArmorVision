@@ -174,6 +174,7 @@ static void enum_segment(const YawPoseTable& table,
                          const Eigen::Matrix<double, 3, 8>& translation_pinv,
                          int k0, int k1, EnumBest& out) {
     const int n_poses = (int)table.rotations.size();
+    const Mat3& K = Intrinsics::instance().K;
     if (k1 > n_poses) k1 = n_poses;
     EnumBest best;
     for (int k = k0; k < k1; ++k) {
@@ -186,14 +187,16 @@ static void enum_segment(const YawPoseTable& table,
             rhs(2*i+1) = v * m[2] - m[1];
         }
         Vec3 translation = translation_pinv * rhs;
+        // m = K·R·P 是像素，translation 是米；候选误差必须加 K·t
+        Vec3 Kt = K * translation;
 
         double sum_err = 0;
         bool depth_pos = true;
         for (int i = 0; i < 4; ++i) {
             const Vec3& m = proj[i];
-            const double hx = m[0] + translation[0];
-            const double hy = m[1] + translation[1];
-            const double depth = m[2] + translation[2];
+            const double hx = m[0] + Kt[0];
+            const double hy = m[1] + Kt[1];
+            const double depth = m[2] + Kt[2];
             if (depth <= 0.0) { depth_pos = false; break; }
             const double dx = hx / depth - ideal[i].x;
             const double dy = hy / depth - ideal[i].y;
