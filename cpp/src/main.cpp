@@ -831,6 +831,7 @@ int main(int argc, char** argv) {
         // —— 瞄准 + 开火 + 串口下发 ——
         auto ta = tick();
         std::string angle_tx_status = "TX --";
+        std::string angle_tel_status;
         Aim aim_for_hud;
         bool has_aim = false;
         if (track) {
@@ -894,12 +895,17 @@ int main(int argc, char** argv) {
                 char txbuf[128];
                 if (sent) {
                     std::snprintf(txbuf, sizeof(txbuf),
-                                  "TX yaw %+6.2f pitch %+6.2f deg t=%ums fire=%d fly=%.0fms age=%.0fms rng=%.2fm obs=%.0fms",
+                                  "TX yaw %+6.2f pitch %+6.2f deg t=%ums fire=%d",
                                   yaw_delta * 57.29577951308232,
                                   pitch_delta * 57.29577951308232,
-                                  ts_ms, fire ? 1 : 0, fly_used * 1000.0, frame_age * 1000.0,
-                                  range_used, obs_age * 1000.0);
+                                  ts_ms, fire ? 1 : 0);
                     angle_tx_status = txbuf;
+                    // 640 宽推流一行放不下 rng，飞行/帧龄/距离/观测拆到第二行，避免 rng 被裁掉
+                    std::snprintf(txbuf, sizeof(txbuf),
+                                  "fly=%.0fms age=%.0fms rng=%.2fm obs=%.0fms",
+                                  fly_used * 1000.0, frame_age * 1000.0,
+                                  range_used, obs_age * 1000.0);
+                    angle_tel_status = txbuf;
                 } else {
                     angle_tx_status = "TX ERROR";
                 }
@@ -1044,6 +1050,7 @@ int main(int argc, char** argv) {
                 hud.lines.emplace_back(buf);
             }
             hud.lines.emplace_back(angle_tx_status.c_str());
+            if (!angle_tel_status.empty()) hud.lines.emplace_back(angle_tel_status.c_str());
         }
         prof.draw += ms_since(tdraw);
 
