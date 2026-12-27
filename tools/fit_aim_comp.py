@@ -84,7 +84,8 @@ def main(argv=None):
                     help="枪口前伸量: 查表 d = EKF距离 - 该值 (默认 0; 2026-12-27 改)")
     ap.add_argument("--sign", type=int, default=1, choices=(1, -1),
                     help="+1: 数据里 + = 落点偏高(需压低瞄准); -1 则相反")
-    ap.add_argument("--enabled", type=int, default=1, choices=(0, 1))
+    ap.add_argument("--enabled", type=int, default=0, choices=(0, 1),
+                    help="是否启用补偿表 (默认 0; 2026-12-27 按用户要求关闭, 可用 --enabled 1 打开)")
     ap.add_argument("--degree", type=int, default=3, help="拟合阶数 (最多 3, 主程序按三次式求值)")
     ap.add_argument("--d-lo", type=float, default=None)
     ap.add_argument("--d-hi", type=float, default=None)

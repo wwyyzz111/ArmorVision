@@ -9,10 +9,10 @@
   "d_hi": 5.0,
   "range_offset_m": 0.0,
   "sign": 1,
-  "enabled": 1,
+  "enabled": 0,
   "r2": 0.9962369092200192,
   "max_err_cm": 0.7576697477643197,
   "n_points": 7,
   "source_data": "aim_comp_points.csv",
-  "fitted_at": "2026-12-27 17:47:50"
+  "fitted_at": "2026-12-27 17:56:22"
 }
