@@ -963,9 +963,7 @@ int main(int argc, char** argv) {
                 cv::Mat zero(1, 3, CV_64F);
                 zero.at<double>(0, 0) = zero.at<double>(0, 1) = zero.at<double>(0, 2) = 0.0;
                 for (int p = 0; p < ARMOR_NUM; ++p) {
-                    // 方案 A: 只画当前被观测(matched)那一块板的预测四边形;
-                    // 其余 3 块是固定 4 板 90°/半径 0.30m 模型推出的, 这台车几何不符会"飘"
-                    if (p != track->matched_id) continue;
+                    // 2026-12-27: 按用户要求画出 EKF 预测的全部 4 块装甲板四边形
                     Mat3 R = Rt.transpose() * track->plates[p].R;
                     Vec3 T = Rt.transpose() * (track->plates[p].t - tt);
                     Mat3 Rc;
