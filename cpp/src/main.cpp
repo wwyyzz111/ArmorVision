@@ -820,8 +820,6 @@ int main(int argc, char** argv) {
                 cv::Mat obj(4, 1, CV_64FC3);
                 for (int i = 0; i < 4; ++i)
                     obj.at<cv::Vec3d>(i, 0) = cv::Vec3d(op[i][0], op[i][1], op[i][2]);
-                cv::Mat zero(1, 3, CV_64F);
-                zero.at<double>(0, 0) = zero.at<double>(0, 1) = zero.at<double>(0, 2) = 0.0;
                 for (int p = 0; p < ARMOR_NUM; ++p) {
                     Mat3 R = Rt.transpose() * track->plates[p].R;
                     Vec3 T = Rt.transpose() * (track->plates[p].t - tt);
@@ -846,13 +844,10 @@ int main(int argc, char** argv) {
                     for (size_t k = 0; k < 4; ++k)
                         if (!std::isfinite(proj[k].x) || !std::isfinite(proj[k].y)) { ok = false; break; }
                     if (!ok) continue;
-                    std::vector<cv::Point2d> cproj;
-                    cv::projectPoints(zero, rvec, tvec, Kcv, Dcv, cproj);
-                    if (!cproj.empty() && std::isfinite(cproj[0].x) && std::isfinite(cproj[0].y)) {
-                        HudSnapshot::DotDraw dd;
-                        dd.x = (float)cproj[0].x; dd.y = (float)cproj[0].y;
-                        hud.dots.push_back(dd);
-                    }
+                    HudSnapshot::PlateDraw pd;
+                    for (int k = 0; k < 4; ++k)
+                        pd.quad[k] = cv::Point2f((float)proj[k].x, (float)proj[k].y);
+                    hud.plates.push_back(pd);
                 }
             }
             // HUD 文本行(与原 HUD 内容相同)
