@@ -22,5 +22,6 @@
   "gravity_mps2": 9.81,
   "latency_ms": 10,
   "drag_k": 0,
-  "target_lost_s": 0.25
+  "target_lost_s": 0.25,
+  "aim_switch_smooth_deg_s": 360.0
 }

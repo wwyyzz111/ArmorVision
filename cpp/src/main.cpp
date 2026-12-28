@@ -81,6 +81,70 @@ struct AppConfig {
     double latency_ms = 10.0;      // 除帧龄外的固定处理延迟(检测→下发)估计
     double drag_k = 0.0;           // 空气阻力系数(1/m), >0 时启用阻力下坠模型(>5m 建议 ~0.02)
     double target_lost_s = 0.25;   // 连续无观测超过该时间则停止开火(裁决器保持)
+    double aim_switch_smooth_deg_s = 360.0;  // 切装甲板时串口目标角的最大变化率(deg/s); 0=关闭
+};
+
+// 串口输出平滑器：只在 EKF 观测板 id 切换时，对绝对目标角做限速插值。
+// 不用低通直接过滤相对 delta，避免和电控闭环叠加产生额外滞后。
+struct AimSwitchSmoother {
+    bool initialized = false;
+    bool switching = false;
+    int last_id = -1;
+    double yaw = 0.0;
+    double pitch = 0.0;
+    double last_time = 0.0;
+
+    void reset() {
+        initialized = false;
+        switching = false;
+        last_id = -1;
+        yaw = pitch = 0.0;
+        last_time = 0.0;
+    }
+
+    bool is_switching() const { return switching; }
+
+    // raw_yaw/raw_pitch 是 EKF 参考系下的绝对目标角，抬头为正。
+    // max_rate_rad_s <= 0 时关闭平滑，直接跟随原始目标。
+    void update(double raw_yaw, double raw_pitch, int id, double timestamp,
+                double max_rate_rad_s) {
+        if (!initialized || timestamp <= last_time || timestamp - last_time > 0.2) {
+            initialized = true;
+            switching = false;
+            last_id = id;
+            yaw = raw_yaw;
+            pitch = raw_pitch;
+            last_time = timestamp;
+            return;
+        }
+
+        const double dt = timestamp - last_time;
+        if (id != last_id) {
+            last_id = id;
+            switching = (max_rate_rad_s > 0.0);
+        }
+
+        if (switching && max_rate_rad_s > 0.0) {
+            const double max_step = max_rate_rad_s * dt;
+            const double dy = wrap_angle(raw_yaw - yaw);
+            const double dp = raw_pitch - pitch;
+            const double sy = std::max(-max_step, std::min(max_step, dy));
+            const double sp = std::max(-max_step, std::min(max_step, dp));
+            yaw = wrap_angle(yaw + sy);
+            pitch += sp;
+            if (std::abs(wrap_angle(raw_yaw - yaw)) < 1e-3 &&
+                std::abs(raw_pitch - pitch) < 1e-3) {
+                yaw = raw_yaw;
+                pitch = raw_pitch;
+                switching = false;
+            }
+        } else {
+            yaw = raw_yaw;
+            pitch = raw_pitch;
+            switching = false;
+        }
+        last_time = timestamp;
+    }
 };
 
 // 极简 JSON 读取(避免引入 jsoncpp 依赖，仅解析本工程需要的字段)
@@ -259,6 +323,8 @@ int main(int argc, char** argv) {
     if (v >= 0) cfg.bullet_v0_mps = v;
     v = json_get_number(pj, "gravity_mps2", -1);
     if (v > 0) cfg.gravity_mps2 = v;
+    v = json_get_number(pj, "aim_switch_smooth_deg_s", -1);
+    if (v >= 0) cfg.aim_switch_smooth_deg_s = v;
             v = json_get_number(pj, "latency_ms", -1);
             if (v >= 0) cfg.latency_ms = v;
             v = json_get_number(pj, "drag_k", -1);
@@ -500,6 +566,7 @@ int main(int argc, char** argv) {
     bool has_quat = false;
     double prev_yaw_delta = 0.0, prev_pitch_delta = 0.0;
     double prev_delta_time = -1.0;
+    AimSwitchSmoother aim_smoother;
 
     cv::Mat frame, work_bgr;
     double timestamp = 0.0;
@@ -728,23 +795,38 @@ int main(int argc, char** argv) {
         // —— 瞄准 + 开火 + 串口下发 ——
         auto ta = tick();
         std::string angle_tx_status = "TX --";
-        Aim aim_for_hud;
-        bool has_aim = false;
-        if (track) {
-            aim_for_hud = aim_from_result(*track, -1, cfg.bullet_v0_mps, cfg.gravity_mps2);
-            has_aim = true;
-        }
-        if (track && has_quat && imu_ok && imu.is_fresh(cfg.imu_fresh_max_age)) {
-            double yaw_delta, pitch_delta, fly_used = 0.0, range_used = 0.0;
-            const double frame_age = std::max(0.0, monotonic_seconds() - timestamp);
-            // 使用 ac79e8d/main 的 EKF 瞄准逻辑：只基于当前 EKF 瞄准板，不做 anchor 未来外推
-            if (angle_delta_from_imu_reference(*track, latest_quat, -1, yaw_delta, pitch_delta,
+    Aim aim_for_hud;
+    bool has_aim = false;
+    if (track) {
+        aim_for_hud = aim_from_result(*track, -1, cfg.bullet_v0_mps, cfg.gravity_mps2);
+        has_aim = true;
+    }
+    if (!track || !has_quat || !imu_ok || !imu.is_fresh(cfg.imu_fresh_max_age))
+        aim_smoother.reset();
+    if (track && has_quat && imu_ok && imu.is_fresh(cfg.imu_fresh_max_age)) {
+        double yaw_delta, pitch_delta, fly_used = 0.0, range_used = 0.0;
+        const double frame_age = std::max(0.0, monotonic_seconds() - timestamp);
+        // 使用 ac79e8d/main 的 EKF 瞄准逻辑：只基于当前 EKF 瞄准板，不做 anchor 未来外推
+        if (angle_delta_from_imu_reference(*track, latest_quat, -1, yaw_delta, pitch_delta,
                                                cfg.bullet_v0_mps, cfg.gravity_mps2)) {
+                const double raw_yaw_delta = yaw_delta;
+                const double raw_pitch_delta = pitch_delta;
+                double current_yaw = 0.0, current_pitch = 0.0;
+                imu_forward_angles(latest_quat, current_yaw, current_pitch);
+                const double raw_target_yaw = wrap_angle(current_yaw + raw_yaw_delta);
+                const double raw_target_pitch = current_pitch + raw_pitch_delta;
+                aim_smoother.update(raw_target_yaw, raw_target_pitch, track->matched_id,
+                                    timestamp, cfg.aim_switch_smooth_deg_s * 0.017453292519943295);
+                if (aim_smoother.is_switching()) fire_arbiter.reset();
+                yaw_delta = wrap_angle(aim_smoother.yaw - current_yaw);
+                pitch_delta = aim_smoother.pitch - current_pitch;
                 Aim aim = aim_for_hud;
                 range_used = aim_for_hud.distance_m;
                 const double obs_age = std::max(0.0, timestamp - tracker.last_measurement_time());
                 const bool target_fresh = obs_age < cfg.target_lost_s;
-                bool should_fire = target_fresh && fire_decision(aim, yaw_delta, pitch_delta);
+                // 开火判定用原始目标误差；切板平滑期间禁止开火
+                bool should_fire = target_fresh && !aim_smoother.is_switching() &&
+                                   fire_decision(aim, raw_yaw_delta, raw_pitch_delta);
                 bool fire = fire_arbiter.update(should_fire);
                 uint32_t ts_ms = static_cast<uint32_t>(
                     std::max(0.0, (timestamp - program_start) * 1000.0));

@@ -125,15 +125,21 @@ bool angle_delta_from_imu_reference(const TrackResult& track,
     double target_pitch = aim_pitch_rad(std::hypot(target[0], target[1]),
                                         -target[2], v0_mps, gravity_mps2);
 
-    Mat3 rotation = quat_to_R(q[0], q[1], q[2], q[3]);
-    // chip +X forward -> EKF (forward, right, down)
-    Vec3 forward(rotation(0,0), -rotation(1,0), -rotation(2,0));
-    double current_yaw = std::atan2(forward[1], forward[0]);
-    double current_pitch = std::atan2(-forward[2], std::max(std::hypot(forward[0], forward[1]), 1e-9));
+    double current_yaw = 0.0, current_pitch = 0.0;
+    imu_forward_angles(q, current_yaw, current_pitch);
 
     yaw_delta = wrap_angle(target_yaw - current_yaw);
     pitch_delta = target_pitch - current_pitch;
     return true;
+}
+
+void imu_forward_angles(const std::array<double, 4>& q,
+                        double& yaw, double& pitch) {
+    Mat3 rotation = quat_to_R(q[0], q[1], q[2], q[3]);
+    // chip +X forward -> EKF (forward, right, down)
+    Vec3 forward(rotation(0,0), -rotation(1,0), -rotation(2,0));
+    yaw = std::atan2(forward[1], forward[0]);
+    pitch = std::atan2(-forward[2], std::max(std::hypot(forward[0], forward[1]), 1e-9));
 }
 
 bool FireArbiter::update(bool should_fire) {

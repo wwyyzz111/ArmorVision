@@ -28,6 +28,10 @@ bool angle_delta_from_imu_reference(const TrackResult& track,
                                     int armor_id, double& yaw_delta, double& pitch_delta,
                                     double v0_mps = 0.0, double gravity_mps2 = 9.80665);
 
+// 当前 IMU 前向在 EKF 参考系下的 yaw/pitch（抬头为正）
+void imu_forward_angles(const std::array<double, 4>& q,
+                        double& yaw, double& pitch);
+
 // 开火裁决器(去抖)
 class FireArbiter {
 public:
