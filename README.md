@@ -36,7 +36,7 @@ ArmorVision/
 ├── tests/                      # test_imu_frames.py
 ├── JETSON_DEPLOY.md            # Jetson 部署流程 + 踩坑记录（很详细）
 ├── 视觉串口协议_发给主控.md     # 双向串口协议
-├── 视觉上行帧格式_19字节.md     # 新上行帧（新增 yaw/pitch 角速度）说明
+├── 视觉上行帧格式_19字节.md     # 上行帧（plate_count，无角速度）说明
 ├── 修改文档.md                  # ★ 相对上游的全部修改（帧率 + 跟踪/瞄准）
 ├── best.pt / best.onnx         # 模型（YOLO11n-pose）
 └── best_fp16.engine            # TensorRT 引擎（*.engine 不入库，见「模型与引擎」）
@@ -65,7 +65,7 @@ ArmorVision/
 5. **整车 EKF**：8 维状态 `[cx,vx,cy,vy,cz,vz,yaw,ω]`；每块板自己的慢变量 `plate_dz / plate_da`；半径学习；马氏距离编号匹配；重投影误差加权观测噪声
 6. **IMU 参考系补偿**：下行 29 字节四元数帧（921600），四元数 → 参考系旋转/平移
 7. **瞄准/开火**：`aim_from_result`、`angle_delta_from_imu_reference`、`fire_decision` + `FireArbiter`；**C++ 版**新增 `aim_pipeline`：本帧观测板（锚点）沿「中心平移 + 圆弧转动」外推到「帧龄 + 处理延迟 + 弹丸飞行时间」，再补重力/空气阻力下坠（`--v0` / `--latency-ms` / `--drag-k`，`target_lost_s` 丢目标停火）。详见 [`cpp/docs/TRACKING_OPT.md`](cpp/docs/TRACKING_OPT.md)
-8. **输出**：上行 19 字节串口帧（fire / yaw Δ / pitch Δ / yaw ω / pitch ω / t_ms / CRC16 / 0D 0A）
+8. **输出**：上行 19 字节串口帧（fire / yaw Δ / pitch Δ / plate_count / t_ms / CRC16 / 0D 0A）
 9. **推流**：HTTP 8080，`/` 看 HTML，`/stream` MJPEG
 
 ## 环境（Jetson Xavier NX 8G / Orin Nano）
@@ -191,8 +191,8 @@ trtexec --onnx=best_640.onnx --fp16 --memPoolSize=workspace:1024MiB --saveEngine
 ## 数据协议
 
 - **下行（主控→视觉）**：29 字节 IMU 四元数帧 `5A A5 | seq | t_us | q(16B) | ref_id | flags | CRC16 | 0D 0A`（CRC 覆盖前 25B）
-- **上行（视觉→主控）**：**19 字节** `A5 5A | fire | yaw_i16 | pitch_i16 | yaw_omega_i16 | pitch_omega_i16 | t_ms_u32 | CRC16 | 0D 0A`
-  - 角度：`int16 = round(rad × 10000)`，角速度：`int16 = round(rad/s × 1000)`，CRC-16/CCITT-FALSE 覆盖前 15 字节
+- **上行（视觉→主控）**：**19 字节** `A5 5A | fire | yaw_i16 | pitch_i16 | plate_count_u32 | t_ms_u32 | CRC16 | 0D 0A`
+  - 角度：`int16 = round(rad × 10000)`，`plate_count`：uint32 小端，初始第一块板为 1，每次切板 +1；CRC-16/CCITT-FALSE 覆盖前 15 字节
 - 详见 `视觉上行帧格式_19字节.md` 与 `视觉串口协议_发给主控.md`
 
 ## 性能参考（Jetson Xavier NX 8G，refine on，IMU 正常）

@@ -90,6 +90,7 @@ struct AimSwitchSmoother {
     bool initialized = false;
     bool switching = false;
     int last_id = -1;
+    uint32_t plate_count = 0;   // 初始第一块目标板为 1，每次切板 +1
     double yaw = 0.0;
     double pitch = 0.0;
     double last_time = 0.0;
@@ -98,11 +99,13 @@ struct AimSwitchSmoother {
         initialized = false;
         switching = false;
         last_id = -1;
+        plate_count = 0;
         yaw = pitch = 0.0;
         last_time = 0.0;
     }
 
     bool is_switching() const { return switching; }
+    uint32_t plate_count_value() const { return plate_count; }
 
     // raw_yaw/raw_pitch 是 EKF 参考系下的绝对目标角，抬头为正。
     // max_rate_rad_s <= 0 时关闭平滑，直接跟随原始目标。
@@ -112,6 +115,7 @@ struct AimSwitchSmoother {
             initialized = true;
             switching = false;
             last_id = id;
+            plate_count = 1;
             yaw = raw_yaw;
             pitch = raw_pitch;
             last_time = timestamp;
@@ -121,6 +125,7 @@ struct AimSwitchSmoother {
         const double dt = timestamp - last_time;
         if (id != last_id) {
             last_id = id;
+            ++plate_count;
             switching = (max_rate_rad_s > 0.0);
         }
 
@@ -564,8 +569,6 @@ int main(int argc, char** argv) {
     // 用于角度增量
     std::array<double, 4> latest_quat{1, 0, 0, 0};
     bool has_quat = false;
-    double prev_yaw_delta = 0.0, prev_pitch_delta = 0.0;
-    double prev_delta_time = -1.0;
     AimSwitchSmoother aim_smoother;
 
     cv::Mat frame, work_bgr;
@@ -830,19 +833,9 @@ int main(int argc, char** argv) {
                 bool fire = fire_arbiter.update(should_fire);
                 uint32_t ts_ms = static_cast<uint32_t>(
                     std::max(0.0, (timestamp - program_start) * 1000.0));
-                double yaw_omega = 0.0, pitch_omega = 0.0;
-                if (prev_delta_time > 0.0) {
-                    double dt = timestamp - prev_delta_time;
-                    if (dt > 1e-4) {
-                        yaw_omega = wrap_angle(yaw_delta - prev_yaw_delta) / dt;
-                        pitch_omega = (pitch_delta - prev_pitch_delta) / dt;
-                    }
-                }
-                prev_yaw_delta = yaw_delta;
-                prev_pitch_delta = pitch_delta;
-                prev_delta_time = timestamp;
                 bool sent = imu.send_angle_delta(yaw_delta, pitch_delta,
-                                                 yaw_omega, pitch_omega, ts_ms, fire);
+                                                 aim_smoother.plate_count_value(),
+                                                 ts_ms, fire);
                 char txbuf[128];
                 if (sent) {
                     std::snprintf(txbuf, sizeof(txbuf),
