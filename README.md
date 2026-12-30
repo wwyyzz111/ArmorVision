@@ -54,6 +54,7 @@ ArmorVision/
 | [`JETSON_DEPLOY.md`](JETSON_DEPLOY.md) | Jetson 部署流程、排障、历史提交 |
 | [`视觉串口协议_发给主控.md`](视觉串口协议_发给主控.md) | 双向串口协议 |
 | [`视觉上行帧格式_19字节.md`](视觉上行帧格式_19字节.md) | 19 字节上行帧详解 |
+| [`视觉上行帧格式_19字节_切换计数版.md`](视觉上行帧格式_19字节_切换计数版.md) | 当前 19 字节上行帧（plate_count，无角速度）详解 |
 | [`deploy/README.md`](deploy/README.md) | 引擎导出与压测 |
 
 ## 管线概览
