@@ -100,19 +100,18 @@ static void adaptive_binary(const cv::Mat& gray, int block, double C,
     cv::GaussianBlur(aw.src_f, aw.mean_f,
                      cv::Size(block, block), 0.0, 0.0,
                      cv::BORDER_REPLICATE | cv::BORDER_ISOLATED);
+    cv::Mat mean_u8;
+    aw.mean_f.convertTo(mean_u8, CV_8U);
 
-    // 注意: 必须在 float 域直接比较 src - mean > -C, 与 OpenCV
-    // cv::adaptiveThreshold(ADAPTIVE_THRESH_GAUSSIAN_C) 语义严格一致。
-    // 之前这里把 mean_f 转成 CV_8U 再比较(量化到整数), 阈值边界会整体偏移,
-    // 导致角点细化结果和 main 分支不同 -> PnP 位置偏 -> 紫色 EKF 预测框对不上。
     const int rows = gray.rows, cols = gray.cols;
+    const int idelta = (int)std::ceil(C);
     dst.create(rows, cols, CV_8UC1);
     for (int y = 0; y < rows; ++y) {
-        const float* s = aw.src_f.ptr<float>(y);
-        const float* m = aw.mean_f.ptr<float>(y);
+        const uchar* s = gray.ptr<uchar>(y);
+        const uchar* m = mean_u8.ptr<uchar>(y);
         uchar* o = dst.ptr<uchar>(y);
         for (int x = 0; x < cols; ++x)
-            o[x] = (s[x] - m[x] > -C) ? 255 : 0;
+            o[x] = ((int)s[x] - (int)m[x] > -idelta) ? 255 : 0;
     }
 }
 
