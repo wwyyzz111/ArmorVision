@@ -91,10 +91,6 @@ struct AimSwitchSmoother {
     bool initialized = false;
     bool switching = false;
     int last_id = -1;
-    int confirmed_id = -1;       // 已确认的目标板 id，用于计数
-    int pending_id = -1;         // 待确认的新板 id
-    int pending_frames = 0;      // 新板连续出现帧数
-    uint32_t plate_count = 0;   // 初始第一块目标板为 1，每次切板 +1
     double yaw = 0.0;
     double pitch = 0.0;
     double last_time = 0.0;
@@ -103,18 +99,11 @@ struct AimSwitchSmoother {
         initialized = false;
         switching = false;
         last_id = -1;
-        confirmed_id = -1;
-        pending_id = -1;
-        pending_frames = 0;
-        plate_count = 0;
         yaw = pitch = 0.0;
         last_time = 0.0;
     }
 
     bool is_switching() const { return switching; }
-    uint32_t plate_count_value() const { return plate_count; }
-
-    static constexpr int PLATE_CONFIRM_FRAMES = 3;
 
     // raw_yaw/raw_pitch 是 EKF 参考系下的绝对目标角，抬头为正。
     // max_rate_rad_s <= 0 时关闭平滑，直接跟随原始目标。
@@ -124,10 +113,6 @@ struct AimSwitchSmoother {
             initialized = true;
             switching = false;
             last_id = id;
-            confirmed_id = id;
-            pending_id = -1;
-            pending_frames = 0;
-            plate_count = 1;
             yaw = raw_yaw;
             pitch = raw_pitch;
             last_time = timestamp;
@@ -138,26 +123,6 @@ struct AimSwitchSmoother {
         if (id != last_id) {
             last_id = id;
             switching = (max_rate_rad_s > 0.0);
-        }
-
-        // 目标板 id 可能因 EKF 匹配瞬态抖动一帧；计数只在同一新板
-        // 连续出现 PLATE_CONFIRM_FRAMES 帧后 +1，避免一次物理切板跳多个数字。
-        if (id == confirmed_id) {
-            pending_id = -1;
-            pending_frames = 0;
-        } else {
-            if (id == pending_id) {
-                ++pending_frames;
-            } else {
-                pending_id = id;
-                pending_frames = 1;
-            }
-            if (pending_frames >= PLATE_CONFIRM_FRAMES) {
-                confirmed_id = id;
-                ++plate_count;
-                pending_id = -1;
-                pending_frames = 0;
-            }
         }
 
         if (switching && max_rate_rad_s > 0.0) {
@@ -604,6 +569,9 @@ int main(int argc, char** argv) {
     bool has_quat = false;
     double prev_yaw_delta = 0.0, prev_pitch_delta = 0.0;
     double prev_delta_time = -1.0;
+    double prev_yaw_omega = 0.0, prev_pitch_omega = 0.0;
+    double prev_omega_time = -1.0;
+    bool have_prev_omega = false;
     AimSwitchSmoother aim_smoother;
 
     cv::Mat frame, work_bgr;
@@ -895,18 +863,34 @@ int main(int argc, char** argv) {
                 uint32_t ts_ms = static_cast<uint32_t>(
                     std::max(0.0, (timestamp - program_start) * 1000.0));
                 double yaw_omega = 0.0, pitch_omega = 0.0;
+                bool omega_valid = false;
                 if (prev_delta_time > 0.0) {
                     const double dt = timestamp - prev_delta_time;
                     if (dt > 1e-4) {
                         yaw_omega = wrap_angle(yaw_delta - prev_yaw_delta) / dt;
                         pitch_omega = (pitch_delta - prev_pitch_delta) / dt;
+                        omega_valid = true;
                     }
+                }
+                double yaw_accel = 0.0, pitch_accel = 0.0;
+                if (have_prev_omega && prev_omega_time > 0.0) {
+                    const double dt = timestamp - prev_omega_time;
+                    if (dt > 1e-4) {
+                        yaw_accel = (yaw_omega - prev_yaw_omega) / dt;
+                        pitch_accel = (pitch_omega - prev_pitch_omega) / dt;
+                    }
+                }
+                if (omega_valid) {
+                    have_prev_omega = true;
+                    prev_yaw_omega = yaw_omega;
+                    prev_pitch_omega = pitch_omega;
+                    prev_omega_time = timestamp;
                 }
                 prev_yaw_delta = yaw_delta;
                 prev_pitch_delta = pitch_delta;
                 prev_delta_time = timestamp;
                 bool sent = imu.send_angle_delta(yaw_delta, pitch_delta,
-                                                 aim_smoother.plate_count_value(),
+                                                 yaw_accel, pitch_accel,
                                                  yaw_omega, pitch_omega,
                                                  ts_ms, fire);
                 char txbuf[128];
