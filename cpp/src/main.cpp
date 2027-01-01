@@ -91,6 +91,9 @@ struct AimSwitchSmoother {
     bool initialized = false;
     bool switching = false;
     int last_id = -1;
+    int confirmed_id = -1;       // 已确认的目标板 id，用于计数
+    int pending_id = -1;         // 待确认的新板 id
+    int pending_frames = 0;      // 新板连续出现帧数
     uint32_t plate_count = 0;   // 初始第一块目标板为 1，每次切板 +1
     double yaw = 0.0;
     double pitch = 0.0;
@@ -100,6 +103,9 @@ struct AimSwitchSmoother {
         initialized = false;
         switching = false;
         last_id = -1;
+        confirmed_id = -1;
+        pending_id = -1;
+        pending_frames = 0;
         plate_count = 0;
         yaw = pitch = 0.0;
         last_time = 0.0;
@@ -107,6 +113,8 @@ struct AimSwitchSmoother {
 
     bool is_switching() const { return switching; }
     uint32_t plate_count_value() const { return plate_count; }
+
+    static constexpr int PLATE_CONFIRM_FRAMES = 3;
 
     // raw_yaw/raw_pitch 是 EKF 参考系下的绝对目标角，抬头为正。
     // max_rate_rad_s <= 0 时关闭平滑，直接跟随原始目标。
@@ -116,6 +124,9 @@ struct AimSwitchSmoother {
             initialized = true;
             switching = false;
             last_id = id;
+            confirmed_id = id;
+            pending_id = -1;
+            pending_frames = 0;
             plate_count = 1;
             yaw = raw_yaw;
             pitch = raw_pitch;
@@ -126,8 +137,27 @@ struct AimSwitchSmoother {
         const double dt = timestamp - last_time;
         if (id != last_id) {
             last_id = id;
-            ++plate_count;
             switching = (max_rate_rad_s > 0.0);
+        }
+
+        // 目标板 id 可能因 EKF 匹配瞬态抖动一帧；计数只在同一新板
+        // 连续出现 PLATE_CONFIRM_FRAMES 帧后 +1，避免一次物理切板跳多个数字。
+        if (id == confirmed_id) {
+            pending_id = -1;
+            pending_frames = 0;
+        } else {
+            if (id == pending_id) {
+                ++pending_frames;
+            } else {
+                pending_id = id;
+                pending_frames = 1;
+            }
+            if (pending_frames >= PLATE_CONFIRM_FRAMES) {
+                confirmed_id = id;
+                ++plate_count;
+                pending_id = -1;
+                pending_frames = 0;
+            }
         }
 
         if (switching && max_rate_rad_s > 0.0) {
