@@ -32,6 +32,11 @@ bool angle_delta_from_imu_reference(const TrackResult& track,
 void imu_forward_angles(const std::array<double, 4>& q,
                         double& yaw, double& pitch);
 
+// 纯重力弹道解算：输入水平距离、目标相对高度(抬头为正)、初速和重力，
+// 输出抬头为正的 pitch 与弹丸飞行时间；不可解返回 false。
+bool solve_gravity_ballistic(double d, double h, double v0, double g,
+                             double& pitch, double& fly_time);
+
 // 开火裁决器(去抖)
 class FireArbiter {
 public:

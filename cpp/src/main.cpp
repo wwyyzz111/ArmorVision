@@ -79,6 +79,7 @@ struct AppConfig {
     double bullet_v0_mps = 0.0;    // 弹丸初速 m/s; 0 = 关闭弹道/飞行时间补偿(只补帧龄与处理延迟)
     double gravity_mps2 = 9.80665;
     double latency_ms = 10.0;      // 除帧龄外的固定处理延迟(检测→下发)估计
+    double aim_lead_scale = 1.0;   // 目标未来位置提前量缩放: 1=完整弹丸飞行时间, 0=关闭
     double drag_k = 0.0;           // 空气阻力系数(1/m), >0 时启用阻力下坠模型(>5m 建议 ~0.02)
     double target_lost_s = 0.25;   // 连续无观测超过该时间则停止开火(裁决器保持)
     double aim_switch_smooth_deg_s = 360.0;  // 切装甲板时串口目标角的最大变化率(deg/s); 0=关闭
@@ -328,6 +329,8 @@ int main(int argc, char** argv) {
     if (v >= 0) cfg.bullet_v0_mps = v;
     v = json_get_number(pj, "gravity_mps2", -1);
     if (v > 0) cfg.gravity_mps2 = v;
+    v = json_get_number(pj, "aim_lead_scale", -1);
+    if (v >= 0) cfg.aim_lead_scale = v;
     v = json_get_number(pj, "aim_switch_smooth_deg_s", -1);
     if (v >= 0) cfg.aim_switch_smooth_deg_s = v;
             v = json_get_number(pj, "latency_ms", -1);
@@ -797,28 +800,54 @@ int main(int argc, char** argv) {
 
         // —— 瞄准 + 开火 + 串口下发 ——
         auto ta = tick();
-        std::string angle_tx_status = "TX --";
+    std::string angle_tx_status = "TX --";
     Aim aim_for_hud;
     bool has_aim = false;
+    TrackResult aim_track;
+    double fly_time_s = 0.0;
     if (track) {
-        aim_for_hud = aim_from_result(*track, -1, cfg.bullet_v0_mps, cfg.gravity_mps2);
+        aim_track = *track;
+        const int aim_id = aim_track.matched_id;
+        if (aim_id >= 0 && aim_id < ARMOR_NUM &&
+            cfg.bullet_v0_mps > 0.0 && cfg.aim_lead_scale > 0.0) {
+            // 只读 EKF 状态外推当前瞄准板到弹丸到达时刻；不修改 tracker。
+            // lead 只包含弹丸飞行时间，不叠加视觉帧龄/固定延迟。
+            Vec3 predicted = aim_track.plates[aim_id].t;
+            for (int it = 0; it < 4; ++it) {
+                const double d = std::hypot(predicted[0], predicted[1]);
+                const double h = -predicted[2];
+                double pitch = 0.0, fly = 0.0;
+                if (!solve_gravity_ballistic(d, h, cfg.bullet_v0_mps, cfg.gravity_mps2,
+                                             pitch, fly)) {
+                    fly_time_s = fly;
+                    break;
+                }
+                fly_time_s = fly;
+                const double lead = std::min(0.8, fly * cfg.aim_lead_scale);
+                const Vec3 next = tracker.predict_armor_position(aim_id, lead);
+                if (!std::isfinite(next[0]) || !std::isfinite(next[1]) ||
+                    !std::isfinite(next[2]))
+                    break;
+                predicted = next;
+                aim_track.plates[aim_id].t = next;
+            }
+        }
+        aim_for_hud = aim_from_result(aim_track, -1, cfg.bullet_v0_mps, cfg.gravity_mps2);
         has_aim = true;
     }
     if (!track || !has_quat || !imu_ok || !imu.is_fresh(cfg.imu_fresh_max_age))
         aim_smoother.reset();
     if (track && has_quat && imu_ok && imu.is_fresh(cfg.imu_fresh_max_age)) {
-        double yaw_delta, pitch_delta, fly_used = 0.0, range_used = 0.0;
+        double yaw_delta, pitch_delta, range_used = 0.0;
         const double frame_age = std::max(0.0, monotonic_seconds() - timestamp);
-        // 使用 ac79e8d/main 的 EKF 瞄准逻辑：只基于当前 EKF 瞄准板，不做 anchor 未来外推
-        if (angle_delta_from_imu_reference(*track, latest_quat, -1, yaw_delta, pitch_delta,
+        // 使用 ac79e8d/main 的 8 维 EKF 状态做独立外推；不改 tracker，不引入旧 anchor
+        if (angle_delta_from_imu_reference(aim_track, latest_quat, -1, yaw_delta, pitch_delta,
                                                cfg.bullet_v0_mps, cfg.gravity_mps2)) {
-                const double raw_yaw_delta = yaw_delta;
-                const double raw_pitch_delta = pitch_delta;
                 double current_yaw = 0.0, current_pitch = 0.0;
                 imu_forward_angles(latest_quat, current_yaw, current_pitch);
-                const double raw_target_yaw = wrap_angle(current_yaw + raw_yaw_delta);
-                const double raw_target_pitch = current_pitch + raw_pitch_delta;
-                aim_smoother.update(raw_target_yaw, raw_target_pitch, track->matched_id,
+                const double raw_target_yaw = wrap_angle(current_yaw + yaw_delta);
+                const double raw_target_pitch = current_pitch + pitch_delta;
+                aim_smoother.update(raw_target_yaw, raw_target_pitch, aim_track.matched_id,
                                     timestamp, cfg.aim_switch_smooth_deg_s * 0.017453292519943295);
                 if (aim_smoother.is_switching()) fire_arbiter.reset();
                 yaw_delta = wrap_angle(aim_smoother.yaw - current_yaw);
@@ -827,9 +856,9 @@ int main(int argc, char** argv) {
                 range_used = aim_for_hud.distance_m;
                 const double obs_age = std::max(0.0, timestamp - tracker.last_measurement_time());
                 const bool target_fresh = obs_age < cfg.target_lost_s;
-                // 开火判定用原始目标误差；切板平滑期间禁止开火
+                // 开火判定使用带飞行时间提前量的平滑后目标误差
                 bool should_fire = target_fresh && !aim_smoother.is_switching() &&
-                                   fire_decision(aim, raw_yaw_delta, raw_pitch_delta);
+                                   fire_decision(aim, yaw_delta, pitch_delta);
                 bool fire = fire_arbiter.update(should_fire);
                 uint32_t ts_ms = static_cast<uint32_t>(
                     std::max(0.0, (timestamp - program_start) * 1000.0));
@@ -842,7 +871,7 @@ int main(int argc, char** argv) {
                                   "TX yaw %+6.2f pitch %+6.2f deg t=%ums fire=%d fly=%.0fms age=%.0fms rng=%.2fm obs=%.0fms",
                                   yaw_delta * 57.29577951308232,
                                   pitch_delta * 57.29577951308232,
-                                  ts_ms, fire ? 1 : 0, fly_used * 1000.0, frame_age * 1000.0,
+                                  ts_ms, fire ? 1 : 0, fly_time_s * 1000.0, frame_age * 1000.0,
                                   range_used, obs_age * 1000.0);
                     angle_tx_status = txbuf;
                 } else {

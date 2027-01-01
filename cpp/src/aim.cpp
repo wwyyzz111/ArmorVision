@@ -43,6 +43,11 @@ static double aim_pitch_rad(double d, double h, double v0, double g) {
     return std::atan2(h, std::max(d, 1e-9));  // 无初速/不可解时退回几何瞄准
 }
 
+bool solve_gravity_ballistic(double d, double h, double v0, double g,
+                             double& pitch, double& fly_time) {
+    return gravity_pitch(d, h, v0, g, pitch, fly_time);
+}
+
 void imu_transform_to_ref(const std::array<double, 4>& q,
                           const Mat3& R_cam2chip, const Vec3& t_cam2chip,
                           Mat3& rotation, Vec3& translation) {

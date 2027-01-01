@@ -385,6 +385,27 @@ TrackResult ArmorTracker::make_result() const {
     return r;
 }
 
+Vec3 ArmorTracker::predict_armor_position(int armor_id, double dt_s) const {
+    if (!initialized_ || armor_id < 0 || armor_id >= armor_num_ ||
+        !std::isfinite(dt_s) || dt_s <= 0.0)
+        return armor_position(x_, armor_id);
+
+    // 只做输出外推，不修改 EKF 的 x_/P_/last_timestamp_；
+    // 与 predict() 使用相同的匀速/角速度与竖直速度衰减模型。
+    dt_s = std::min(dt_s, 1.0);
+    Vec8 s = x_;
+    s[0] = x_[0] + x_[1] * dt_s;
+    s[2] = x_[2] + x_[3] * dt_s;
+    if (VERTICAL_VELOCITY_TIME_CONSTANT_S > 0.0) {
+        const double tau = VERTICAL_VELOCITY_TIME_CONSTANT_S;
+        s[4] = x_[4] + x_[5] * tau * (1.0 - std::exp(-dt_s / tau));
+    } else {
+        s[4] = x_[4] + x_[5] * dt_s;
+    }
+    s[6] = wrap_angle(x_[6] + x_[7] * dt_s);
+    return armor_position(s, armor_id);
+}
+
 const TrackResult* ArmorTracker::update(double timestamp, const std::vector<Detection>& detections) {
     // 乱序保护
     if (initialized_ && timestamp <= last_timestamp_)
