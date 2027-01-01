@@ -602,6 +602,8 @@ int main(int argc, char** argv) {
     // 用于角度增量
     std::array<double, 4> latest_quat{1, 0, 0, 0};
     bool has_quat = false;
+    double prev_yaw_delta = 0.0, prev_pitch_delta = 0.0;
+    double prev_delta_time = -1.0;
     AimSwitchSmoother aim_smoother;
 
     cv::Mat frame, work_bgr;
@@ -892,8 +894,20 @@ int main(int argc, char** argv) {
                 bool fire = fire_arbiter.update(should_fire);
                 uint32_t ts_ms = static_cast<uint32_t>(
                     std::max(0.0, (timestamp - program_start) * 1000.0));
+                double yaw_omega = 0.0, pitch_omega = 0.0;
+                if (prev_delta_time > 0.0) {
+                    const double dt = timestamp - prev_delta_time;
+                    if (dt > 1e-4) {
+                        yaw_omega = wrap_angle(yaw_delta - prev_yaw_delta) / dt;
+                        pitch_omega = (pitch_delta - prev_pitch_delta) / dt;
+                    }
+                }
+                prev_yaw_delta = yaw_delta;
+                prev_pitch_delta = pitch_delta;
+                prev_delta_time = timestamp;
                 bool sent = imu.send_angle_delta(yaw_delta, pitch_delta,
                                                  aim_smoother.plate_count_value(),
+                                                 yaw_omega, pitch_omega,
                                                  ts_ms, fire);
                 char txbuf[128];
                 if (sent) {
