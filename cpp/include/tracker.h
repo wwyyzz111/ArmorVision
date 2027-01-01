@@ -31,8 +31,8 @@ public:
     const std::array<double, 4>& plate_da() const { return plate_da_; }
     double yaw_state() const { return x_[6]; }
 
-    // 不改 EKF 状态，按当前 8 维状态外推某一装甲板在 dt_s 后的位置。
-    // 用于瞄准时加入弹丸飞行时间的目标提前量。
+    // 不改 EKF 状态，按当前 8 维状态外推某一装甲板在 dt_s 后的位置(用于弹丸飞行时间提前量)。
+    // 只读 x_，运动模型与 predict() 的 F 矩阵严格一致。
     Vec3 predict_armor_position(int armor_id, double dt_s) const;
 
 private:

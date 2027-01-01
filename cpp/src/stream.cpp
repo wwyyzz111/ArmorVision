@@ -220,7 +220,10 @@ static void draw_hud_on(cv::Mat& img, const HudSnapshot& snap, double s) {
             q[k] = cv::Point((int)(pl.quad[k].x * s), (int)(pl.quad[k].y * s));
         const cv::Point* qp[1] = {q};
         int npt[1] = {4};
-        cv::polylines(img, qp, npt, 1, true, cv::Scalar(255, 140, 205), 2, cv::LINE_AA);
+        // 当前瞄准板(matched)画黄色加粗, 其余板画粉色
+        cv::Scalar c = pl.is_matched ? cv::Scalar(0, 255, 255) : cv::Scalar(255, 140, 205);
+        int thick = pl.is_matched ? 3 : 2;
+        cv::polylines(img, qp, npt, 1, true, c, thick, cv::LINE_AA);
     }
     // 字号/行距按缩放系数反比: 640 图上 0.62, 1440 原图上 ~1.4, 视觉占比一致
     const double fsz = 0.62 * (0.444444 / s);   // s=0.444(640) -> 0.62 ; s=1(1440) -> 1.40

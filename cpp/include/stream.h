@@ -44,6 +44,7 @@ struct HudSnapshot {
     std::vector<DotDraw> dots;                 // 装甲板投影点(原图坐标)
     struct PlateDraw {
         cv::Point2f quad[4]{};                 // EKF 四块装甲板预测框角点(原图坐标)
+        bool is_matched = false;               // 是否当前瞄准板(matched_id), 画黄色
     };
     std::vector<PlateDraw> plates;             // EKF 四块装甲板预测框
 };

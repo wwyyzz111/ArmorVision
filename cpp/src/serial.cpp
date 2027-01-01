@@ -48,8 +48,8 @@ uint16_t crc16(const std::vector<uint8_t>& data) {
 static constexpr uint8_t CMD_HEADER[] = {0xA5, 0x5A};
 static constexpr uint8_t CMD_TAIL[] = {0x0D, 0x0A};
 static constexpr double CMD_ANGLE_SCALE = 10000.0;
+static constexpr double CMD_ACCEL_SCALE = 1000.0;   // 角加速度 rad/s^2 * 1000
 static constexpr double CMD_OMEGA_SCALE = 1000.0;   // 角速度 rad/s * 1000
-static constexpr double CMD_ACCEL_SCALE = 1000.0;   // 角加速度 rad/s² * 1000
 
 std::vector<uint8_t> build_angle_command(double yaw_delta_rad, double pitch_delta_rad,
                                          double yaw_accel_rad_s2, double pitch_accel_rad_s2,
@@ -71,8 +71,9 @@ std::vector<uint8_t> build_angle_command(double yaw_delta_rad, double pitch_delt
     pitch_a_scaled = std::max(-32768, std::min(32767, pitch_a_scaled));
     yaw_w_scaled = std::max(-32768, std::min(32767, yaw_w_scaled));
     pitch_w_scaled = std::max(-32768, std::min(32767, pitch_w_scaled));
+
     std::vector<uint8_t> payload;
-    payload.reserve(23);   // 帧头2 + fire1 + yaw2 + pitch2 + yaw_a2 + pitch_a2 + yaw_w2 + pitch_w2 + t_ms4 + CRC2 + tail2
+    payload.reserve(23);  // 帧头2 + fire1 + yaw2 + pitch2 + yaw_a2 + pitch_a2 + yaw_w2 + pitch_w2 + t_ms4 + crc2 + tail2
     payload.push_back(CMD_HEADER[0]);
     payload.push_back(CMD_HEADER[1]);
     payload.push_back(fire ? 0x01 : 0x00);
@@ -82,10 +83,10 @@ std::vector<uint8_t> build_angle_command(double yaw_delta_rad, double pitch_delt
     // pitch int16 小端
     payload.push_back(static_cast<uint8_t>(pitch_scaled & 0xFF));
     payload.push_back(static_cast<uint8_t>((pitch_scaled >> 8) & 0xFF));
-    // yaw 角加速度 int16 小端 (rad/s² * 1000)
+    // yaw 角加速度 int16 小端 (rad/s^2 * 1000)
     payload.push_back(static_cast<uint8_t>(yaw_a_scaled & 0xFF));
     payload.push_back(static_cast<uint8_t>((yaw_a_scaled >> 8) & 0xFF));
-    // pitch 角加速度 int16 小端 (rad/s² * 1000)
+    // pitch 角加速度 int16 小端 (rad/s^2 * 1000)
     payload.push_back(static_cast<uint8_t>(pitch_a_scaled & 0xFF));
     payload.push_back(static_cast<uint8_t>((pitch_a_scaled >> 8) & 0xFF));
     // yaw 角速度 int16 小端 (rad/s * 1000)

@@ -223,7 +223,7 @@ void ArmorTracker::learn_plate_height(int id, double z_measured) {
 
     double residual = z_measured - armor_z(x_, id);
     plate_dz_[id] += PLATE_HEIGHT_LEARN_RATE * residual;
-    if (std::abs(plate_dz_[id]) > PLATE_HEIGHT_LIMIT_M) limit_hit_ = true;
+    // 去掉 limit_hit_ 触发: 顶到限幅只钳位, 不重置整个 tracker(避免频繁 reset 导致跟踪断续)
     plate_seen_[id] = true;
 
     int seen_count = 0;
@@ -248,7 +248,7 @@ void ArmorTracker::learn_plate_angle(int id, double yaw_measured) {
 
     double residual = wrap_angle(yaw_measured - armor_angle(x_, id));
     plate_da_[id] += PLATE_ANGLE_LEARN_RATE * residual;
-    if (std::abs(plate_da_[id]) > PLATE_ANGLE_LIMIT_DEG * DEG2RAD) limit_hit_ = true;
+    // 去掉 limit_hit_ 触发: 顶到限幅只钳位, 不重置整个 tracker
     plate_angle_seen_[id] = true;
 
     int seen_count = 0;
@@ -365,7 +365,22 @@ bool ArmorTracker::diverged() const {
 
 TrackResult ArmorTracker::make_result() const {
     TrackResult r;
-    r.matched_id = last_armor_id_;
+    // 选"外法线最朝向相机"的板作为目标板(matched_id)：
+    // 旋转中的装甲板，该打的是那块正对相机(外法线指向相机)的板，而不是"最后被处理的板"。
+    // 判据: 板子外法线单位向量 n 与「板子->相机」方向单位向量 d 的点积最大。
+    double best_dot = -1e30;
+    int best_id = last_armor_id_;
+    for (int id = 0; id < armor_num_; ++id) {
+        double a = armor_angle(x_, id);
+        Vec3 p = armor_position(x_, id);
+        double plen = std::hypot(p[0], p[1]);
+        if (plen < 1e-9) continue;
+        double nx = std::cos(a), ny = std::sin(a);          // 外法线(径向朝外)
+        double dx = -p[0] / plen, dy = -p[1] / plen;         // 板子->相机(指向原点)
+        double dot = nx * dx + ny * dy;
+        if (dot > best_dot) { best_dot = dot; best_id = id; }
+    }
+    r.matched_id = best_id;
     for (int id = 0; id < armor_num_; ++id) {
         double a = armor_angle(x_, id);
         r.plates[id].R = rotation_z(a) * rotation_y(ARMOR_PITCH_RAD);
@@ -391,17 +406,20 @@ Vec3 ArmorTracker::predict_armor_position(int armor_id, double dt_s) const {
         return armor_position(x_, armor_id);
 
     // 只做输出外推，不修改 EKF 的 x_/P_/last_timestamp_；
-    // 与 predict() 使用相同的匀速/角速度与竖直速度衰减模型。
-    dt_s = std::min(dt_s, 1.0);
+    // 运动模型与 predict() 的 F 矩阵严格一致：
+    //   x[0] += x[1]*dt  (cx)
+    //   x[2] += x[3]*dt  (cy)
+    //   x[4] += x[5]*dt*0.5*(1+decay)  (cz, 竖直速度带衰减)
+    //   x[6] += x[7]*dt  (角度)
+    dt_s = std::min(dt_s, MAX_PREDICT_DT);
+    double decay = 1.0;
+    if (VERTICAL_VELOCITY_TIME_CONSTANT_S > 0.0)
+        decay = std::exp(-dt_s / VERTICAL_VELOCITY_TIME_CONSTANT_S);
+
     Vec8 s = x_;
     s[0] = x_[0] + x_[1] * dt_s;
     s[2] = x_[2] + x_[3] * dt_s;
-    if (VERTICAL_VELOCITY_TIME_CONSTANT_S > 0.0) {
-        const double tau = VERTICAL_VELOCITY_TIME_CONSTANT_S;
-        s[4] = x_[4] + x_[5] * tau * (1.0 - std::exp(-dt_s / tau));
-    } else {
-        s[4] = x_[4] + x_[5] * dt_s;
-    }
+    s[4] = x_[4] + x_[5] * dt_s * 0.5 * (1.0 + decay);
     s[6] = wrap_angle(x_[6] + x_[7] * dt_s);
     return armor_position(s, armor_id);
 }
@@ -442,11 +460,8 @@ const TrackResult* ArmorTracker::update(double timestamp, const std::vector<Dete
         // 先学慢变量，再更新滤波器
         learn_plate_height(id, det.position[2]);
         learn_plate_angle(id, det.yaw);
-        if (limit_hit_) {
-            std::fprintf(stderr, "\n[EKF] plate_dz/plate_da 顶到限幅, reset tracker\n");
-            reset();
-            return nullptr;
-        }
+        // 去掉 limit_hit_ -> reset: plate_dz/plate_da 顶限幅时已在 learn 内钳位,
+        // 不再重置整个 tracker(避免频繁 reset 导致跟踪断续、预测框对不上)。
 
         apply_update(meas, noise, id);
         used_ids.push_back(id);

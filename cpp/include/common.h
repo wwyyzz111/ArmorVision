@@ -141,7 +141,7 @@ constexpr double RADIUS_PAIR_TOLERANCE_DEG = 25.0;
 // ⑨ 瞄准输出 / 开火裁决
 // ============================================================================
 constexpr double AIM_TRUST_DEG        = 3.0;
-constexpr double FIRE_ANGLE_DEG       = 3.0;  // 2026-12-30: 2.0 -> 3.0，放宽开火许可角误差
+constexpr double FIRE_ANGLE_DEG       = 2.0;
 constexpr double FIRE_DIST_MIN_M      = 0.5;
 constexpr double FIRE_DIST_MAX_M      = 6.0;
 constexpr int    FIRE_DEBOUNCE_ON     = 8;

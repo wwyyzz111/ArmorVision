@@ -1,12 +1,11 @@
 // ============================================================================
 //  detector.cpp —— TensorRT YOLO Pose 检测实现
 //  对应 Python armorDetect.py
-//
-//  性能要点(详见 detector.h 顶部):
-//   pinned 内存 + 私有 CUDA stream + 整型快速预处理 + Top-K 后处理
 // ============================================================================
 
 #include "detector.h"
+
+#include <chrono>
 #include "solve_pnp.h"
 
 #include <opencv2/imgproc.hpp>
@@ -14,11 +13,9 @@
 #include <NvInfer.h>
 #include <NvOnnxParser.h>
 #include <fstream>
-#include <thread>
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
-#include <cstring>
 
 namespace armor {
 
@@ -37,12 +34,14 @@ static TrtLogger g_logger;
 Detector::Detector() = default;
 
 Detector::~Detector() {
-    if (stream_) cudaStreamDestroy(stream_);
-    if (input_buf_) cudaFree(input_buf_);
-    if (output_buf_) cudaFree(output_buf_);
-    if (src_device_) cudaFree(src_device_);
-    if (input_host_) cudaFreeHost(input_host_);
-    if (output_host_) cudaFreeHost(output_host_);
+    if (stream_) cudaStreamDestroy(static_cast<cudaStream_t>(stream_));
+    for (int s = 0; s < kSlots; ++s) {
+        if (done_ev_[s]) cudaEventDestroy(static_cast<cudaEvent_t>(done_ev_[s]));
+        if (input_buf_[s]) cudaFree(input_buf_[s]);
+        if (output_buf_[s]) cudaFree(output_buf_[s]);
+        if (input_host_[s]) cudaFreeHost(input_host_[s]);
+        if (output_host_[s]) cudaFreeHost(output_host_[s]);
+    }
 }
 
 bool Detector::load_engine(const std::string& path) {
@@ -58,8 +57,8 @@ bool Detector::load_engine(const std::string& path) {
     if (!runtime_) return false;
     engine_.reset(runtime_->deserializeCudaEngine(data.data(), size));
     if (!engine_) return false;
-    context_.reset(engine_->createExecutionContext());
-    if (!context_) return false;
+    context_[0].reset(engine_->createExecutionContext());
+    if (!context_[0]) return false;
     return true;
 }
 
@@ -105,8 +104,8 @@ bool Detector::build_engine_from_onnx(const std::string& onnx_path, const std::s
     runtime_.reset(createInferRuntime(g_logger));
     engine_.reset(runtime_->deserializeCudaEngine(plan->data(), plan->size()));
     if (!engine_) return false;
-    context_.reset(engine_->createExecutionContext());
-    return context_ != nullptr;
+    context_[0].reset(engine_->createExecutionContext());
+    return context_[0] != nullptr;
 }
 
 bool Detector::init(const Config& cfg) {
@@ -124,7 +123,6 @@ bool Detector::init(const Config& cfg) {
     num_outputs_ = 0;
     input_w_ = input_h_ = 0;
     input_size_ = output_size_ = 0;
-    out_names_.clear();
 
     for (int i = 0; i < num_io; ++i) {
         const char* name = engine_->getIOTensorName(i);
@@ -133,20 +131,20 @@ bool Detector::init(const Config& cfg) {
 
         if (mode == TensorIOMode::kINPUT) {
             // 输入 [1, 3, H, W]
-            in_name_ = name;
             input_h_ = dims.d[2];
             input_w_ = dims.d[3];
             input_size_ = 1;
             for (int d = 0; d < dims.nbDims; ++d) input_size_ *= dims.d[d];
             input_size_ *= sizeof(float);
+            in_name_ = name;
         } else {
             // 输出
-            out_names_.push_back(name);
             size_t elems = 1;
             for (int d = 0; d < dims.nbDims; ++d) elems *= dims.d[d];
             output_dims_.push_back(static_cast<int>(elems));
             output_size_ += elems * sizeof(float);
             num_outputs_++;
+            out_names_.push_back(name);
         }
     }
 
@@ -155,103 +153,71 @@ bool Detector::init(const Config& cfg) {
         return false;
     }
 
-    if (cudaMalloc(&input_buf_, input_size_) != cudaSuccess ||
-        cudaMalloc(&output_buf_, output_size_) != cudaSuccess) {
-        std::fprintf(stderr, "[TRT] cudaMalloc 失败 (in=%zu out=%zu)\n", input_size_, output_size_);
-        return false;
-    }
-    // pinned host 内存: 免去普通内存 -> staging 的额外拷贝, H2D/D2H 直接 DMA
-    if (cudaMallocHost(&input_host_, input_size_) != cudaSuccess ||
-        cudaMallocHost(&output_host_, output_size_) != cudaSuccess ||
-        cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
-        std::fprintf(stderr, "[TRT] pinned host 内存/stream 创建失败\n");
-        return false;
-    }
-
-    canvas_u8_.create(input_h_, input_w_, CV_8UC3);
-    canvas_u8_.setTo(cv::Scalar(114, 114, 114));
-
-    // 绑定 tensor 地址一次(engine 不变就无需每帧重绑)
-    context_->setTensorAddress(in_name_, input_buf_);
-    size_t offset = 0;
-    for (size_t i = 0; i < out_names_.size(); ++i) {
-        context_->setTensorAddress(out_names_[i],
-            reinterpret_cast<char*>(output_buf_) + offset);
-        offset += static_cast<size_t>(output_dims_[i]) * sizeof(float);
+    // —— 异步流水线: 2 个槽位, 各自 device/pinned-host 缓冲 + execution context + event ——
+    cudaStreamCreate(reinterpret_cast<cudaStream_t*>(&stream_));
+    for (int s = 0; s < kSlots; ++s) {
+        cudaMalloc(&input_buf_[s], input_size_);
+        cudaMalloc(&output_buf_[s], output_size_);
+        void* ih = nullptr;
+        void* oh = nullptr;
+        cudaMallocHost(&ih, input_size_);
+        cudaMallocHost(&oh, output_size_);
+        input_host_[s] = static_cast<float*>(ih);
+        output_host_[s] = static_cast<float*>(oh);
+        cudaEventCreate(reinterpret_cast<cudaEvent_t*>(&done_ev_[s]));
+        context_[s].reset(engine_->createExecutionContext());
+        context_[s]->setTensorAddress(in_name_, input_buf_[s]);
+        size_t offset = 0;
+        for (size_t k = 0; k < out_names_.size(); ++k) {
+            context_[s]->setTensorAddress(out_names_[k],
+                reinterpret_cast<char*>(output_buf_[s]) + offset);
+            offset += static_cast<size_t>(output_dims_[k]) * sizeof(float);
+        }
     }
 
-    std::fprintf(stderr, "[TRT] 检测器就绪: 输入 %dx%d, %d 个输出 (pinned+stream)\n",
+    std::fprintf(stderr, "[TRT] 检测器就绪: 输入 %dx%d, %d 个输出 (double-buffer + stream)\n",
                  input_w_, input_h_, num_outputs_);
     return true;
 }
 
 void Detector::warmup() {
-    cv::Mat dummy(input_h_, input_w_, CV_8UC3, cv::Scalar(0, 0, 0));
+    cv::Mat dummy(input_h_, input_w_, CV_8UC3, cv::Scalar(0,0,0));
     detect(dummy);
 }
 
-void Detector::letterbox_params(int src_w, int src_h, float& scale, float& pad_x, float& pad_y) {
-    // letterbox: 等比缩放 + 居中（先缩放，不足的部分上下/左右补灰 114）
-    scale = std::min(static_cast<float>(input_w_) / src_w, static_cast<float>(input_h_) / src_h);
-    const int new_w = static_cast<int>(src_w * scale);
-    const int new_h = static_cast<int>(src_h * scale);
+void Detector::preprocess(const cv::Mat& bgr, int slot, float& scale, float& pad_x, float& pad_y) {
+    int w = bgr.cols, h = bgr.rows;
+    // letterbox: 等比缩放 + 居中
+    scale = std::min(static_cast<float>(input_w_) / w, static_cast<float>(input_h_) / h);
+    int new_w = static_cast<int>(w * scale);
+    int new_h = static_cast<int>(h * scale);
     pad_x = (input_w_ - new_w) / 2.0f;
     pad_y = (input_h_ - new_h) / 2.0f;
-}
 
-void Detector::preprocess(const cv::Mat& bgr, float& scale, float& pad_x, float& pad_y) {
-    const int w = bgr.cols, h = bgr.rows;
-    letterbox_params(w, h, scale, pad_x, pad_y);
-    const int new_w = static_cast<int>(w * scale);
-    const int new_h = static_cast<int>(h * scale);
+    cv::Mat resized;
+    cv::resize(bgr, resized, cv::Size(new_w, new_h));
+    cv::Mat canvas(input_h_, input_w_, CV_8UC3, cv::Scalar(114, 114, 114));
+    resized.copyTo(canvas(cv::Rect(static_cast<int>(pad_x), static_cast<int>(pad_y), new_w, new_h)));
 
-    // 1) 缩放到 new_w x new_h (INTER_LINEAR 对比 INTER_AREA 在 2x 下采样时快很多)
-    cv::resize(bgr, resized_u8_, cv::Size(new_w, new_h), 0, 0, cv::INTER_LINEAR);
+    // BGR -> RGB, 归一化到 [0,1]，CHW 排布
+    cv::Mat rgb;
+    cv::cvtColor(canvas, rgb, cv::COLOR_BGR2RGB);
+    rgb.convertTo(rgb, CV_32FC3, 1.0f / 255.0f);
 
-    // 2) 画布整块填 114 再贴, 避免每帧 memset(只有边缘有 pad, 实际直接覆盖即可)
-    const int px = static_cast<int>(pad_x);
-    const int py = static_cast<int>(pad_y);
-    if (px > 0 || py > 0 || new_w < input_w_ || new_h < input_h_) {
-        canvas_u8_.setTo(cv::Scalar(114, 114, 114));
-    }
-    resized_u8_.copyTo(canvas_u8_(cv::Rect(px, py, new_w, new_h)));
-
-    // 3) BGR -> RGB + /255 + 去交织 CHW 合并成一次遍历
-    //    (省掉 cv::cvtColor + convertTo 两次全图遍历, ARM 单核上约省 2ms)
-    const int plane = input_w_ * input_h_;
-    float* dst0 = input_host_;
-    float* dst1 = input_host_ + plane;
-    float* dst2 = input_host_ + 2 * plane;
-    constexpr float inv255 = 1.0f / 255.0f;
+    // 填充 host 缓冲(CHW)
+    int c = input_w_ * input_h_;
     for (int y = 0; y < input_h_; ++y) {
-        const unsigned char* src = canvas_u8_.ptr<unsigned char>(y);
-        const int row = y * input_w_;
+        const float* row = rgb.ptr<float>(y);
+        float* ih = input_host_[slot];
         for (int x = 0; x < input_w_; ++x) {
-            const unsigned char* p = src + 3 * x;
-            dst0[row + x] = static_cast<float>(p[2]) * inv255;  // R
-            dst1[row + x] = static_cast<float>(p[1]) * inv255;  // G
-            dst2[row + x] = static_cast<float>(p[0]) * inv255;  // B
+            ih[0 * c + y * input_w_ + x] = row[x * 3 + 0];
+            ih[1 * c + y * input_w_ + x] = row[x * 3 + 1];
+            ih[2 * c + y * input_w_ + x] = row[x * 3 + 2];
         }
     }
 }
 
-void Detector::ensure_src_buffer(int w, int h) {
-    if (src_device_ && src_dev_w_ == w && src_dev_h_ == h) return;
-    if (src_device_) { cudaFree(src_device_); src_device_ = nullptr; }
-    // 原图 BGR 3 通道 uchar，按 pitch 对齐分配（cudaMemcpy2DAsync 用）
-    if (cudaMallocPitch(reinterpret_cast<void**>(&src_device_), &src_pitch_,
-                        static_cast<size_t>(w) * 3, static_cast<size_t>(h)) != cudaSuccess) {
-        std::fprintf(stderr, "[TRT] GPU 预处理: 原图 device 缓冲分配失败, 回退 CPU\n");
-        src_device_ = nullptr;
-        src_pitch_ = 0;
-        src_dev_w_ = src_dev_h_ = 0;
-        return;
-    }
-    src_dev_w_ = w;
-    src_dev_h_ = h;
-}
-
-std::vector<BoxWithCorners> Detector::postprocess(float scale, float pad_x, float pad_y) {
+std::vector<BoxWithCorners> Detector::postprocess(int slot, float scale, float pad_x, float pad_y) {
     std::vector<BoxWithCorners> results;
 
     // Ultralytics YOLO pose 导出张量布局(实测): [1, C, N]
@@ -265,33 +231,16 @@ std::vector<BoxWithCorners> Detector::postprocess(float scale, float pad_x, floa
     const int total = output_dims_[0];
     if (C <= 0 || total % C != 0) return results;
     const int N = total / C;
-    const float* out = output_host_;
-    const float* conf_row = out + 4 * N;
+    const float* out = output_host_[slot];
 
-    // 1) 置信度过滤。先粗扫拿 count/最大值, 空帧直接返回(无目标是最常见状态)
-    float max_conf = 0.0f;
-    for (int i = 0; i < N; ++i) {
-        const float c = conf_row[i];
-        if (c > max_conf) max_conf = c;
-    }
-    if (!(max_conf >= cfg_.confidence)) return results;
-
+    // 1) 置信度过滤
     struct Cand { float conf; int idx; };
     std::vector<Cand> cands;
-    cands.reserve(256);
+    cands.reserve(512);
     for (int i = 0; i < N; ++i) {
-        const float conf = conf_row[i];
-        if (conf >= cfg_.confidence)
+        const float conf = out[4 * N + i];
+        if (std::isfinite(conf) && conf >= cfg_.confidence)
             cands.push_back({conf, i});
-    }
-    if (cands.empty()) return results;
-
-    // Top-K: 候选太多时只保留最高的 K 个(避免 90% 低分锚框全量排序)
-    const size_t k_limit = static_cast<size_t>(cfg_.top_k > 0 ? cfg_.top_k : 512);
-    if (cands.size() > k_limit) {
-        std::nth_element(cands.begin(), cands.begin() + k_limit, cands.end(),
-                         [](const Cand& a, const Cand& b) { return a.conf > b.conf; });
-        cands.resize(k_limit);
     }
     std::sort(cands.begin(), cands.end(),
               [](const Cand& a, const Cand& b) { return a.conf > b.conf; });
@@ -299,8 +248,6 @@ std::vector<BoxWithCorners> Detector::postprocess(float scale, float pad_x, floa
     // 2) 反 letterbox 到原图坐标 + NMS
     struct Box { float x0, y0, x1, y1, conf; int idx; };
     std::vector<Box> kept;
-    kept.reserve(cfg_.max_targets);
-    const float inv_scale = 1.0f / scale;
     for (const Cand& cd : cands) {
         const int i = cd.idx;
         const float cx = out[0 * N + i], cy = out[1 * N + i];
@@ -308,10 +255,10 @@ std::vector<BoxWithCorners> Detector::postprocess(float scale, float pad_x, floa
         if (!std::isfinite(cx) || !std::isfinite(cy) ||
             !std::isfinite(w) || !std::isfinite(h)) continue;
         Box b;
-        b.x0 = (cx - w * 0.5f - pad_x) * inv_scale;
-        b.y0 = (cy - h * 0.5f - pad_y) * inv_scale;
-        b.x1 = (cx + w * 0.5f - pad_x) * inv_scale;
-        b.y1 = (cy + h * 0.5f - pad_y) * inv_scale;
+        b.x0 = (cx - w * 0.5f - pad_x) / scale;
+        b.y0 = (cy - h * 0.5f - pad_y) / scale;
+        b.x1 = (cx + w * 0.5f - pad_x) / scale;
+        b.y1 = (cy + h * 0.5f - pad_y) / scale;
         b.conf = cd.conf;
         b.idx = i;
         if (b.x1 <= b.x0 || b.y1 <= b.y0) continue;
@@ -332,103 +279,83 @@ std::vector<BoxWithCorners> Detector::postprocess(float scale, float pad_x, floa
         if (kept.size() >= static_cast<size_t>(cfg_.max_targets)) break;
     }
 
-    // 3) 关键点(栈数组, 不建 vector)
-    results.reserve(kept.size());
+    // 3) 关键点
     for (const Box& b : kept) {
         BoxWithCorners bc;
         bc.box = {b.x0, b.y0, b.x1, b.y1};
-        bc.conf = b.conf;
-        cv::Point2f kp[4];
+        std::vector<cv::Point2f> pts;
+        pts.reserve(kpt);
         bool ok = true;
-        for (int k = 0; k < kpt && k < 4; ++k) {
+        for (int k = 0; k < kpt; ++k) {
             const float px = out[(5 + k * 3 + 0) * N + b.idx];
             const float py = out[(5 + k * 3 + 1) * N + b.idx];
+            const float pc = out[(5 + k * 3 + 2) * N + b.idx];
+            (void)pc;
             if (!std::isfinite(px) || !std::isfinite(py)) { ok = false; break; }
-            kp[k] = cv::Point2f((px - pad_x) * inv_scale, (py - pad_y) * inv_scale);
+            pts.emplace_back((px - pad_x) / scale, (py - pad_y) / scale);
         }
-        if (!ok || kpt < 4) continue;
-        for (int k = 0; k < 4; ++k) bc.corners[k] = kp[k];
-        // 排序: 用固定 4 点冒泡(按 atan2), 避免 std::sort + lambda 开销可忽略但省
-        order_corners_stack(bc.corners);
+        if (!ok || static_cast<int>(pts.size()) != 4) continue;
+        order_corners(pts);
+        std::copy(pts.begin(), pts.end(), bc.corners.begin());
         results.push_back(bc);
     }
     return results;
 }
 
+bool Detector::submit(const cv::Mat& bgr, int slot) {
+    if (!ready() || slot < 0 || slot >= kSlots) return false;
+    static double a_pre = 0, a_send = 0;
+    static int n = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    float scale = 0, pad_x = 0, pad_y = 0;
+    preprocess(bgr, slot, scale, pad_x, pad_y);
+    slot_scale_[slot] = scale;
+    slot_pad_x_[slot] = pad_x;
+    slot_pad_y_[slot] = pad_y;
+    const auto t1 = std::chrono::steady_clock::now();
+
+    cudaStream_t st = static_cast<cudaStream_t>(stream_);
+    cudaMemcpyAsync(input_buf_[slot], input_host_[slot], input_size_, cudaMemcpyHostToDevice, st);
+    context_[slot]->enqueueV3(st);
+    cudaMemcpyAsync(output_host_[slot], output_buf_[slot], output_size_, cudaMemcpyDeviceToHost, st);
+    cudaEventRecord(static_cast<cudaEvent_t>(done_ev_[slot]), st);
+    const auto t2 = std::chrono::steady_clock::now();
+
+    a_pre += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    a_send += std::chrono::duration<double, std::milli>(t2 - t1).count();
+    if (++n >= 60) {
+        std::fprintf(stderr, "\n[DET-T] submit: pre %.2f | enqueue %.2f ms (avg of %d)\n",
+                     a_pre / n, a_send / n, n);
+        a_pre = a_send = 0;
+        n = 0;
+    }
+    return true;
+}
+
+std::vector<BoxWithCorners> Detector::collect(int slot) {
+    if (!ready() || slot < 0 || slot >= kSlots) return {};
+    static double a_wait = 0, a_post = 0;
+    static int n = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    cudaEventSynchronize(static_cast<cudaEvent_t>(done_ev_[slot]));
+    const auto t1 = std::chrono::steady_clock::now();
+    auto results = postprocess(slot, slot_scale_[slot], slot_pad_x_[slot], slot_pad_y_[slot]);
+    const auto t2 = std::chrono::steady_clock::now();
+
+    a_wait += std::chrono::duration<double, std::milli>(t1 - t0).count();
+    a_post += std::chrono::duration<double, std::milli>(t2 - t1).count();
+    if (++n >= 60) {
+        std::fprintf(stderr, "\n[DET-T] collect: wait %.2f | post %.2f ms (avg of %d)\n",
+                     a_wait / n, a_post / n, n);
+        a_wait = a_post = 0;
+        n = 0;
+    }
+    return results;
+}
+
 std::vector<BoxWithCorners> Detector::detect(const cv::Mat& bgr) {
-    if (!ready() || bgr.empty()) return {};
-    if (!submit(bgr)) return {};
-    std::vector<BoxWithCorners> out;
-    while (!collect_ready(out)) {
-        std::this_thread::yield();
-    }
-    return out;
-}
-
-// ———— 异步流水（2026-12 新增）————
-//  submit: 预处理 → H2D → enqueueV3 → D2H，全部排进私有 stream，不在这里等 GPU；
-//  collect_ready: 非阻塞查询 stream（cudaStreamQuery），算完了才后处理并返回 true。
-bool Detector::submit(const cv::Mat& bgr) {
-    if (!ready() || bgr.empty() || pending_) return false;
-    return submit_raw(bgr.data, bgr.cols, bgr.rows, bgr.step);
-}
-
-// 零拷贝提交: 与 submit(cv::Mat) 相同的流程, 但不构造 Mat 中转,
-// 直接把调用方提供的 BGR 指针(H2D 源)交给 CUDA。CPU 预处理路径需要一个 Mat 头,
-// 但那只是包装指针、不拷像素。
-bool Detector::submit_raw(const unsigned char* bgr, int width, int height, size_t step) {
-    if (!ready() || !bgr || width <= 0 || height <= 0 || pending_) return false;
-    float scale = 0.0f, pad_x = 0.0f, pad_y = 0.0f;
-    letterbox_params(width, height, scale, pad_x, pad_y);
-    pending_scale_ = scale;
-    pending_pad_x_ = pad_x;
-    pending_pad_y_ = pad_y;
-
-    if (cfg_.preprocess_gpu) {
-        ensure_src_buffer(width, height);
-        if (src_device_) {
-            // 1) H2D: 原图 BGR -> device（pitch 对齐, DMA 不占 CPU）
-            cudaMemcpy2DAsync(src_device_, src_pitch_, bgr, step,
-                              static_cast<size_t>(width) * 3, height,
-                              cudaMemcpyHostToDevice, stream_);
-            // 2) kernel: 原图 device -> input_buf_(CHW float, 直接是模型输入)
-            gpu_preprocess(src_device_, width, height, src_pitch_,
-                           static_cast<float*>(input_buf_), input_w_, input_h_,
-                           scale, pad_x, pad_y, stream_);
-        } else {
-            // device 缓冲分配失败 -> 回退 CPU 预处理
-            cv::Mat view(height, width, CV_8UC3, const_cast<unsigned char*>(bgr), step);
-            preprocess(view, scale, pad_x, pad_y);
-            cudaMemcpyAsync(input_buf_, input_host_, input_size_,
-                            cudaMemcpyHostToDevice, stream_);
-        }
-    } else {
-        cv::Mat view(height, width, CV_8UC3, const_cast<unsigned char*>(bgr), step);
-        preprocess(view, scale, pad_x, pad_y);
-        cudaMemcpyAsync(input_buf_, input_host_, input_size_,
-                        cudaMemcpyHostToDevice, stream_);
-    }
-
-    // 推理(TRT 在 stream_ 上排队, 前面 H2D/kernel 先完成)
-    if (!context_->enqueueV3(stream_)) {
-        std::fprintf(stderr, "[TRT] enqueueV3 失败\n");
-        cudaStreamSynchronize(stream_);
-        pending_ = false;
-        return false;
-    }
-    // D2H: 排在推理后面(同 stream 隐式串行)，不在这里同步
-    cudaMemcpyAsync(output_host_, output_buf_, output_size_,
-                    cudaMemcpyDeviceToHost, stream_);
-    pending_ = true;
-    return true;
-}
-
-bool Detector::collect_ready(std::vector<BoxWithCorners>& out) {
-    if (!ready() || !pending_) return false;
-    if (cudaStreamQuery(stream_) != cudaSuccess) return false;   // 还没算完
-    pending_ = false;
-    out = postprocess(pending_scale_, pending_pad_x_, pending_pad_y_);
-    return true;
+    if (!submit(bgr, 0)) return {};
+    return collect(0);
 }
 
 } // namespace armor

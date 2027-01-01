@@ -188,9 +188,9 @@ bool HikCamera::read(cv::Mat& frame, double& timestamp) {
         image_buffer = impl_->bgr_buf.data();
     }
 
-    // 零拷贝: 直接包装内部缓冲(下一帧会覆盖, 调用方在本帧处理完前不得保存引用)。
-    // 原实现 tmp.copyTo(frame) 每帧额外 memcpy 1440*1080*3 字节。
-    frame = cv::Mat(h, w, CV_8UC3, image_buffer);
+    // 包装成 OpenCV Mat 并拷贝(下一帧会覆盖缓冲区, 必须独立)
+    cv::Mat tmp(h, w, CV_8UC3, image_buffer);
+    tmp.copyTo(frame);
     return true;
 }
 

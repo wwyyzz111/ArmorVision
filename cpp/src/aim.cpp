@@ -9,7 +9,9 @@
 namespace armor {
 
 // 纯重力弹道解算（参考 Tongji SuperPower tools/trajectory.cpp，MIT）：
-// h 为相对枪口/云台原点的高度，向上为正；返回抬头为正的 pitch 与飞行时间。
+// d = 水平距离, h = 目标相对枪口高度(向上为正), v0 = 弹丸初速, g = 重力。
+// 返回抬头为正的 pitch 与弹丸飞行时间；不可解返回 false。
+// 物理: 抛物线方程  y = x*tanθ - g*x²/(2*v0²*cos²θ), 令 y(x=d)=h 解 θ。
 static bool gravity_pitch(double d, double h, double v0, double g,
                           double& pitch, double& fly_time) {
     if (!(v0 > 1e-6) || !(g > 0.0) || !(d > 1e-6) ||
@@ -32,6 +34,7 @@ static bool gravity_pitch(double d, double h, double v0, double g,
     const double t1 = d / (v0 * c1);
     const double t2 = d / (v0 * c2);
     if (!std::isfinite(t1) || !std::isfinite(t2)) return false;
+    // 取飞行时间更短的解(平射解，而非高抛解)
     if (t1 <= t2) { pitch = p1; fly_time = t1; }
     else          { pitch = p2; fly_time = t2; }
     return std::isfinite(pitch) && std::isfinite(fly_time);
@@ -40,7 +43,8 @@ static bool gravity_pitch(double d, double h, double v0, double g,
 static double aim_pitch_rad(double d, double h, double v0, double g) {
     double pitch = 0.0, fly_time = 0.0;
     if (gravity_pitch(d, h, v0, g, pitch, fly_time)) return pitch;
-    return std::atan2(h, std::max(d, 1e-9));  // 无初速/不可解时退回几何瞄准
+    // 无初速/不可解时退回几何瞄准(直线瞄准)
+    return std::atan2(h, std::max(d, 1e-9));
 }
 
 bool solve_gravity_ballistic(double d, double h, double v0, double g,
@@ -85,7 +89,8 @@ Aim aim_from_result(const TrackResult& track, int armor_id,
     aim.valid = true;
     aim.armor_id = armor_id;
     aim.yaw_deg = std::atan2(y, x) * RAD2DEG;
-    // EKF z 向下为正；弹道公式 h 向上为正
+    // EKF 系 z 向下为正，弹道公式 h 向上为正，故 h = -z；
+    // v0_mps>0 时走纯重力弹道补偿，否则退回几何瞄准(和旧逻辑一致)。
     aim.pitch_deg = aim_pitch_rad(horizontal, -z, v0_mps, gravity_mps2) * RAD2DEG;
     aim.distance_m = horizontal;
 

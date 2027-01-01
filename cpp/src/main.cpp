@@ -79,73 +79,16 @@ struct AppConfig {
     double bullet_v0_mps = 0.0;    // 弹丸初速 m/s; 0 = 关闭弹道/飞行时间补偿(只补帧龄与处理延迟)
     double gravity_mps2 = 9.80665;
     double latency_ms = 10.0;      // 除帧龄外的固定处理延迟(检测→下发)估计
-    double aim_lead_scale = 1.0;   // 目标未来位置提前量缩放: 1=完整弹丸飞行时间, 0=关闭
     double drag_k = 0.0;           // 空气阻力系数(1/m), >0 时启用阻力下坠模型(>5m 建议 ~0.02)
     double target_lost_s = 0.25;   // 连续无观测超过该时间则停止开火(裁决器保持)
-    double aim_switch_smooth_deg_s = 360.0;  // 切装甲板时串口目标角的最大变化率(deg/s); 0=关闭
-};
-
-// 串口输出平滑器：只在 EKF 观测板 id 切换时，对绝对目标角做限速插值。
-// 不用低通直接过滤相对 delta，避免和电控闭环叠加产生额外滞后。
-struct AimSwitchSmoother {
-    bool initialized = false;
-    bool switching = false;
-    int last_id = -1;
-    double yaw = 0.0;
-    double pitch = 0.0;
-    double last_time = 0.0;
-
-    void reset() {
-        initialized = false;
-        switching = false;
-        last_id = -1;
-        yaw = pitch = 0.0;
-        last_time = 0.0;
-    }
-
-    bool is_switching() const { return switching; }
-
-    // raw_yaw/raw_pitch 是 EKF 参考系下的绝对目标角，抬头为正。
-    // max_rate_rad_s <= 0 时关闭平滑，直接跟随原始目标。
-    void update(double raw_yaw, double raw_pitch, int id, double timestamp,
-                double max_rate_rad_s) {
-        if (!initialized || timestamp <= last_time || timestamp - last_time > 0.2) {
-            initialized = true;
-            switching = false;
-            last_id = id;
-            yaw = raw_yaw;
-            pitch = raw_pitch;
-            last_time = timestamp;
-            return;
-        }
-
-        const double dt = timestamp - last_time;
-        if (id != last_id) {
-            last_id = id;
-            switching = (max_rate_rad_s > 0.0);
-        }
-
-        if (switching && max_rate_rad_s > 0.0) {
-            const double max_step = max_rate_rad_s * dt;
-            const double dy = wrap_angle(raw_yaw - yaw);
-            const double dp = raw_pitch - pitch;
-            const double sy = std::max(-max_step, std::min(max_step, dy));
-            const double sp = std::max(-max_step, std::min(max_step, dp));
-            yaw = wrap_angle(yaw + sy);
-            pitch += sp;
-            if (std::abs(wrap_angle(raw_yaw - yaw)) < 1e-3 &&
-                std::abs(raw_pitch - pitch) < 1e-3) {
-                yaw = raw_yaw;
-                pitch = raw_pitch;
-                switching = false;
-            }
-        } else {
-            yaw = raw_yaw;
-            pitch = raw_pitch;
-            switching = false;
-        }
-        last_time = timestamp;
-    }
+    double aim_lead_scale = 0.6;   // 目标未来位置提前量缩放: 1=完整弹丸飞行时间, 0=关闭外推
+    // —— 角点时域滤波(抑制 YOLO 检测框帧间跳变) ——
+    double corner_smooth_alpha = 0.5;  // 一阶低通系数 0~1; 越大越跟手(滤波弱), 越小越平滑(滤波强); 0=关
+    double corner_jump_px = 30.0;      // 框中心位移超过该像素值视为新目标/误检, 不滤波直接重置
+    // —— 切板平滑(一块板转到两块板时 matched_id 跳变导致的"抽一下") ——
+    double aim_switch_slew_deg_s = 180.0;  // 切板时目标角限速(deg/s); 0=关闭切板平滑
+    double aim_switch_thresh_deg = 25.0;   // 目标角相对平滑角突变超过该值(deg)判定为切板
+    int    ekf_reset_every_n = 60;    // 每 N 帧主动 reset EKF(防慢变量 plate_dz/da 长期学歪); 0=关
 };
 
 // 极简 JSON 读取(避免引入 jsoncpp 依赖，仅解析本工程需要的字段)
@@ -320,20 +263,28 @@ int main(int argc, char** argv) {
             v = json_get_number(pj, "imu_fresh_max_age", -1);
             if (v > 0) cfg.imu_fresh_max_age = v;
             // —— 预测瞄准/弹道(可被 params.json 覆盖, 命令行优先级更高) ——
-    v = json_get_number(pj, "bullet_v0_mps", -1);
-    if (v >= 0) cfg.bullet_v0_mps = v;
-    v = json_get_number(pj, "gravity_mps2", -1);
-    if (v > 0) cfg.gravity_mps2 = v;
-    v = json_get_number(pj, "aim_lead_scale", -1);
-    if (v >= 0) cfg.aim_lead_scale = v;
-    v = json_get_number(pj, "aim_switch_smooth_deg_s", -1);
-    if (v >= 0) cfg.aim_switch_smooth_deg_s = v;
+            v = json_get_number(pj, "bullet_v0_mps", -1);
+            if (v >= 0) cfg.bullet_v0_mps = v;
+            v = json_get_number(pj, "gravity_mps2", -1);
+            if (v > 0) cfg.gravity_mps2 = v;
+            v = json_get_number(pj, "aim_lead_scale", -1);
+            if (v >= 0) cfg.aim_lead_scale = v;
             v = json_get_number(pj, "latency_ms", -1);
             if (v >= 0) cfg.latency_ms = v;
             v = json_get_number(pj, "drag_k", -1);
             if (v >= 0) cfg.drag_k = v;
             v = json_get_number(pj, "target_lost_s", -1);
             if (v > 0) cfg.target_lost_s = v;
+            v = json_get_number(pj, "corner_smooth_alpha", -1);
+            if (v >= 0) cfg.corner_smooth_alpha = v;
+            v = json_get_number(pj, "corner_jump_px", -1);
+            if (v > 0) cfg.corner_jump_px = v;
+            v = json_get_number(pj, "aim_switch_slew_deg_s", -1);
+            if (v >= 0) cfg.aim_switch_slew_deg_s = v;
+            v = json_get_number(pj, "aim_switch_thresh_deg", -1);
+            if (v > 0) cfg.aim_switch_thresh_deg = v;
+            v = json_get_number(pj, "ekf_reset_every_n", -1);
+            if (v >= 0) cfg.ekf_reset_every_n = static_cast<int>(v);
         }
     }
 
@@ -507,6 +458,17 @@ int main(int argc, char** argv) {
     std::deque<float> det_q;      // 每帧 det 墙钟 ms(提交→收回), 仅观测用
     std::chrono::steady_clock::time_point det_submit_t;   // 上次 submit 的 tick
 
+    // ===== 角点时域滤波(抑制 YOLO 检测框帧间跳变, 在 PnP 之前对图像角点做低通) =====
+    // 用 box 中心最近邻把前后帧同一块板关联起来, 对 4 个角点做一阶低通:
+    //   smoothed = alpha * new + (1-alpha) * prev
+    // 每帧滤波后刷新 prev 状态; 中心位移超过 corner_jump_px 视为新目标, 直接重置不过滤。
+    struct CornerTrack {
+        double cx = 0.0, cy = 0.0;               // 上一帧 box 中心(像素)
+        std::array<cv::Point2f, 4> corners;      // 上一帧滤波后的角点
+        bool valid = false;
+    };
+    std::vector<CornerTrack> corner_tracks;      // 上一帧各目标的角点状态
+
     std::thread capture_thread([&] {
         int next_slot = 0;
         while (!g_shutdown.load() && !cap_stop.load()) {
@@ -569,10 +531,14 @@ int main(int argc, char** argv) {
     bool has_quat = false;
     double prev_yaw_delta = 0.0, prev_pitch_delta = 0.0;
     double prev_delta_time = -1.0;
+    // yaw/pitch 角加速度(rad/s^2) = 相邻两次角速度差 / dt
     double prev_yaw_omega = 0.0, prev_pitch_omega = 0.0;
-    double prev_omega_time = -1.0;
-    bool have_prev_omega = false;
-    AimSwitchSmoother aim_smoother;
+    // 切板平滑状态: 参考系下平滑后的绝对目标角
+    double smooth_yaw = 0.0, smooth_pitch = 0.0;
+    bool smooth_initialized = false;
+    bool switching = false;   // 正在切板平滑过渡(期间禁止开火)
+    // 每 N 帧主动 reset EKF 的帧计数器
+    uint64_t ekf_frame_count = 0;
 
     cv::Mat frame, work_bgr;
     double timestamp = 0.0;
@@ -761,6 +727,71 @@ int main(int argc, char** argv) {
             refined_corners.push_back(rres[i].corners);
         }
 
+        // 1.5) 角点时域低通滤波(抑制 YOLO 检测框帧间跳变, 在 PnP 之前)
+        //   对每个框按 box 中心最近邻关联上一帧, 匹配上的 4 个角点做指数平滑。
+        if (cfg.corner_smooth_alpha > 0.0 && !dets.empty()) {
+            const double alpha = std::max(0.0, std::min(1.0, cfg.corner_smooth_alpha));
+            // 本帧每个框的中心
+            std::vector<double> cur_cx(dets.size()), cur_cy(dets.size());
+            for (size_t i = 0; i < dets.size(); ++i) {
+                cur_cx[i] = (dets[i].box[0] + dets[i].box[2]) * 0.5;
+                cur_cy[i] = (dets[i].box[1] + dets[i].box[3]) * 0.5;
+            }
+            std::vector<CornerTrack> next_tracks;
+            next_tracks.reserve(dets.size());
+            std::vector<bool> used(dets.size(), false);
+            // 贪心最近邻: 每个上一帧 track 找最近的未用当前框
+            for (const auto& tr : corner_tracks) {
+                if (!tr.valid) continue;
+                int best = -1;
+                double best_d2 = 1e30;
+                for (size_t i = 0; i < dets.size(); ++i) {
+                    if (used[i]) continue;
+                    double dx = cur_cx[i] - tr.cx, dy = cur_cy[i] - tr.cy;
+                    double d2 = dx * dx + dy * dy;
+                    if (d2 < best_d2) { best_d2 = d2; best = (int)i; }
+                }
+                if (best >= 0) {
+                    double jump = std::sqrt(best_d2);
+                    if (jump <= cfg.corner_jump_px) {
+                        used[best] = true;
+                        CornerTrack nt;
+                        nt.cx = cur_cx[best];
+                        nt.cy = cur_cy[best];
+                        nt.valid = true;
+                        // 4 角点指数平滑
+                        if (refined_corners[best].size() == 4) {
+                            for (int k = 0; k < 4; ++k) {
+                                float sx = alpha * refined_corners[best][k].x + (1.0f - alpha) * tr.corners[k].x;
+                                float sy = alpha * refined_corners[best][k].y + (1.0f - alpha) * tr.corners[k].y;
+                                nt.corners[k] = cv::Point2f(sx, sy);
+                            }
+                            refined_corners[best] = std::vector<cv::Point2f>(nt.corners.begin(), nt.corners.end());
+                        } else {
+                            for (int k = 0; k < 4; ++k) nt.corners[k] = tr.corners[k];
+                        }
+                        next_tracks.push_back(nt);
+                    }
+                    // jump 超过阈值: 视为新目标, 下面统一按新目标初始化
+                }
+            }
+            // 未匹配的当前框(新目标) -> 直接以当前角点初始化 track
+            for (size_t i = 0; i < dets.size(); ++i) {
+                if (used[i]) continue;
+                CornerTrack nt;
+                nt.cx = cur_cx[i];
+                nt.cy = cur_cy[i];
+                nt.valid = true;
+                if (refined_corners[i].size() == 4) {
+                    for (int k = 0; k < 4; ++k) nt.corners[k] = refined_corners[i][k];
+                } else {
+                    for (int k = 0; k < 4; ++k) nt.corners[k] = cv::Point2f(0, 0);
+                }
+                next_tracks.push_back(nt);
+            }
+            corner_tracks = std::move(next_tracks);
+        }
+
         // 2) PnP: 单框枚举 0.7ms(实测 NX 上并行反而 1.9ms -> 默认串行, 见 solve_pnp.cpp)
         //    多框时在 refined_corners 之间串行即可; 若将来要并行, 打开 pnp_set_parallel_enabled
         auto tp = tick();
@@ -782,6 +813,15 @@ int main(int argc, char** argv) {
 
         // —— EKF 更新 ——
         auto te = tick();
+        // 每 N 帧主动 reset EKF: 防止慢变量 plate_dz/plate_da 长时间不重置导致学歪。
+        // 只重置 EKF 状态(慢变量+状态), 不碰其它逻辑; 下一帧用当前检测重新初始化。
+        if (cfg.ekf_reset_every_n > 0) {
+            ++ekf_frame_count;
+            if (ekf_frame_count >= static_cast<uint64_t>(cfg.ekf_reset_every_n)) {
+                tracker.reset();
+                ekf_frame_count = 0;
+            }
+        }
         const TrackResult* track_raw = tracker.update(timestamp, detections);
         prof.ekf += ms_since(te);
 
@@ -800,106 +840,119 @@ int main(int argc, char** argv) {
 
         // —— 瞄准 + 开火 + 串口下发 ——
         auto ta = tick();
-    std::string angle_tx_status = "TX --";
-    Aim aim_for_hud;
-    bool has_aim = false;
-    TrackResult aim_track;
-    double fly_time_s = 0.0;
-    if (track) {
-        aim_track = *track;
-        const int aim_id = aim_track.matched_id;
-        if (aim_id >= 0 && aim_id < ARMOR_NUM &&
-            cfg.bullet_v0_mps > 0.0 && cfg.aim_lead_scale > 0.0) {
-            // 只读 EKF 状态外推当前瞄准板到弹丸到达时刻；不修改 tracker。
-            // lead 只包含弹丸飞行时间，不叠加视觉帧龄/固定延迟。
-            Vec3 predicted = aim_track.plates[aim_id].t;
-            for (int it = 0; it < 4; ++it) {
-                const double d = std::hypot(predicted[0], predicted[1]);
-                const double h = -predicted[2];
-                double pitch = 0.0, fly = 0.0;
-                if (!solve_gravity_ballistic(d, h, cfg.bullet_v0_mps, cfg.gravity_mps2,
-                                             pitch, fly)) {
+        std::string angle_tx_status = "TX --";
+        Aim aim_for_hud;
+        bool has_aim = false;
+        TrackResult aim_track;
+        double fly_time_s = 0.0;
+        if (track) {
+            aim_track = *track;
+            const int aim_id = aim_track.matched_id;
+            // 飞行时间外推: 只读 EKF 状态把瞄准板推到弹丸到达时刻, 不改 tracker。
+            if (aim_id >= 0 && aim_id < ARMOR_NUM &&
+                cfg.bullet_v0_mps > 0.0 && cfg.aim_lead_scale > 0.0) {
+                Vec3 predicted = aim_track.plates[aim_id].t;
+                for (int it = 0; it < 4; ++it) {
+                    const double d = std::hypot(predicted[0], predicted[1]);
+                    const double h = -predicted[2];
+                    double pitch = 0.0, fly = 0.0;
+                    if (!solve_gravity_ballistic(d, h, cfg.bullet_v0_mps, cfg.gravity_mps2,
+                                                 pitch, fly))
+                        break;
                     fly_time_s = fly;
-                    break;
+                    // 提前量 = 弹丸飞行时间×缩放 + 固定系统延迟补偿(latency_ms)
+                    // latency_ms 补偿检测→下发→云台响应等整条链路的固定延迟。
+                    const double lead = std::min(0.8, fly * cfg.aim_lead_scale) +
+                                        cfg.latency_ms / 1000.0;
+                    const Vec3 next = tracker.predict_armor_position(aim_id, lead);
+                    if (!std::isfinite(next[0]) || !std::isfinite(next[1]) ||
+                        !std::isfinite(next[2]))
+                        break;
+                    predicted = next;
+                    aim_track.plates[aim_id].t = next;
                 }
-                fly_time_s = fly;
-                const double lead = std::min(0.8, fly * cfg.aim_lead_scale);
-                const Vec3 next = tracker.predict_armor_position(aim_id, lead);
-                if (!std::isfinite(next[0]) || !std::isfinite(next[1]) ||
-                    !std::isfinite(next[2]))
-                    break;
-                predicted = next;
-                aim_track.plates[aim_id].t = next;
             }
+            aim_for_hud = aim_from_result(aim_track, -1, cfg.bullet_v0_mps, cfg.gravity_mps2);
+            has_aim = true;
         }
-        aim_for_hud = aim_from_result(aim_track, -1, cfg.bullet_v0_mps, cfg.gravity_mps2);
-        has_aim = true;
-    }
-    if (!track || !has_quat || !imu_ok || !imu.is_fresh(cfg.imu_fresh_max_age))
-        aim_smoother.reset();
-    if (track && has_quat && imu_ok && imu.is_fresh(cfg.imu_fresh_max_age)) {
-        double yaw_delta, pitch_delta, range_used = 0.0;
-        const double frame_age = std::max(0.0, monotonic_seconds() - timestamp);
-        // 使用 ac79e8d/main 的 8 维 EKF 状态做独立外推；不改 tracker，不引入旧 anchor
-        if (angle_delta_from_imu_reference(aim_track, latest_quat, -1, yaw_delta, pitch_delta,
+        if (track && has_quat && imu_ok && imu.is_fresh(cfg.imu_fresh_max_age)) {
+            double yaw_delta, pitch_delta, fly_used = 0.0, range_used = 0.0;
+            const double frame_age = std::max(0.0, monotonic_seconds() - timestamp);
+            if (angle_delta_from_imu_reference(aim_track, latest_quat, -1, yaw_delta, pitch_delta,
                                                cfg.bullet_v0_mps, cfg.gravity_mps2)) {
-                double current_yaw = 0.0, current_pitch = 0.0;
-                imu_forward_angles(latest_quat, current_yaw, current_pitch);
-                const double raw_target_yaw = wrap_angle(current_yaw + yaw_delta);
-                const double raw_target_pitch = current_pitch + pitch_delta;
-                aim_smoother.update(raw_target_yaw, raw_target_pitch, aim_track.matched_id,
-                                    timestamp, cfg.aim_switch_smooth_deg_s * 0.017453292519943295);
-                if (aim_smoother.is_switching()) fire_arbiter.reset();
-                yaw_delta = wrap_angle(aim_smoother.yaw - current_yaw);
-                pitch_delta = aim_smoother.pitch - current_pitch;
+                // —— 切板平滑: 一块板转到两块板时 matched_id 跳变, yaw_delta 会突变 ~90° ——
+                //   对下发增量做限速平滑, 过渡期间 switching=true 禁止开火, 避免云台"抽一下"。
+                if (cfg.aim_switch_slew_deg_s > 0.0) {
+                    if (!smooth_initialized) {
+                        smooth_yaw = yaw_delta;
+                        smooth_pitch = pitch_delta;
+                        smooth_initialized = true;
+                        switching = false;
+                    } else {
+                        double dyaw = wrap_angle(yaw_delta - smooth_yaw);
+                        double dpitch = pitch_delta - smooth_pitch;
+                        // 每帧最大步长 = 限速(deg/s) * 帧间隔(s); 帧间隔用上次发送到现在的时长, 首帧给默认 0.011s
+                        double frame_dt = (prev_delta_time > 0.0) ? (timestamp - prev_delta_time) : 0.011;
+                        frame_dt = std::max(1e-3, std::min(0.05, frame_dt));
+                        double max_step = cfg.aim_switch_slew_deg_s * DEG2RAD * frame_dt;
+                        bool is_switch = std::abs(dyaw) > cfg.aim_switch_thresh_deg * DEG2RAD ||
+                                         std::abs(dpitch) > cfg.aim_switch_thresh_deg * DEG2RAD;
+                        if (is_switch) {
+                            double step_yaw = std::max(-max_step, std::min(max_step, dyaw));
+                            double step_pitch = std::max(-max_step, std::min(max_step, dpitch));
+                            smooth_yaw = wrap_angle(smooth_yaw + step_yaw);
+                            smooth_pitch += step_pitch;
+                            switching = std::abs(wrap_angle(yaw_delta - smooth_yaw)) > 1e-3 ||
+                                        std::abs(pitch_delta - smooth_pitch) > 1e-3;
+                        } else {
+                            smooth_yaw = yaw_delta;
+                            smooth_pitch = pitch_delta;
+                            switching = false;
+                        }
+                    }
+                    yaw_delta = smooth_yaw;
+                    pitch_delta = smooth_pitch;
+                }
                 Aim aim = aim_for_hud;
                 range_used = aim_for_hud.distance_m;
                 const double obs_age = std::max(0.0, timestamp - tracker.last_measurement_time());
                 const bool target_fresh = obs_age < cfg.target_lost_s;
-                // 开火判定使用带飞行时间提前量的平滑后目标误差
-                bool should_fire = target_fresh && !aim_smoother.is_switching() &&
-                                   fire_decision(aim, yaw_delta, pitch_delta);
+                bool should_fire = target_fresh && !switching && fire_decision(aim, yaw_delta, pitch_delta);
                 bool fire = fire_arbiter.update(should_fire);
                 uint32_t ts_ms = static_cast<uint32_t>(
                     std::max(0.0, (timestamp - program_start) * 1000.0));
                 double yaw_omega = 0.0, pitch_omega = 0.0;
-                bool omega_valid = false;
                 if (prev_delta_time > 0.0) {
-                    const double dt = timestamp - prev_delta_time;
+                    double dt = timestamp - prev_delta_time;
                     if (dt > 1e-4) {
                         yaw_omega = wrap_angle(yaw_delta - prev_yaw_delta) / dt;
                         pitch_omega = (pitch_delta - prev_pitch_delta) / dt;
-                        omega_valid = true;
                     }
                 }
+                // 角加速度 = 角速度差分 / dt
                 double yaw_accel = 0.0, pitch_accel = 0.0;
-                if (have_prev_omega && prev_omega_time > 0.0) {
-                    const double dt = timestamp - prev_omega_time;
+                if (prev_delta_time > 0.0) {
+                    double dt = timestamp - prev_delta_time;
                     if (dt > 1e-4) {
                         yaw_accel = (yaw_omega - prev_yaw_omega) / dt;
                         pitch_accel = (pitch_omega - prev_pitch_omega) / dt;
                     }
                 }
-                if (omega_valid) {
-                    have_prev_omega = true;
-                    prev_yaw_omega = yaw_omega;
-                    prev_pitch_omega = pitch_omega;
-                    prev_omega_time = timestamp;
-                }
                 prev_yaw_delta = yaw_delta;
                 prev_pitch_delta = pitch_delta;
+                prev_yaw_omega = yaw_omega;
+                prev_pitch_omega = pitch_omega;
                 prev_delta_time = timestamp;
                 bool sent = imu.send_angle_delta(yaw_delta, pitch_delta,
                                                  yaw_accel, pitch_accel,
-                                                 yaw_omega, pitch_omega,
-                                                 ts_ms, fire);
+                                                 yaw_omega, pitch_omega, ts_ms, fire);
                 char txbuf[128];
                 if (sent) {
                     std::snprintf(txbuf, sizeof(txbuf),
                                   "TX yaw %+6.2f pitch %+6.2f deg t=%ums fire=%d fly=%.0fms age=%.0fms rng=%.2fm obs=%.0fms",
                                   yaw_delta * 57.29577951308232,
                                   pitch_delta * 57.29577951308232,
-                                  ts_ms, fire ? 1 : 0, fly_time_s * 1000.0, frame_age * 1000.0,
+                                  ts_ms, fire ? 1 : 0, fly_used * 1000.0, frame_age * 1000.0,
                                   range_used, obs_age * 1000.0);
                     angle_tx_status = txbuf;
                 } else {
@@ -982,6 +1035,7 @@ int main(int argc, char** argv) {
                     HudSnapshot::PlateDraw pd;
                     for (int k = 0; k < 4; ++k)
                         pd.quad[k] = cv::Point2f((float)proj[k].x, (float)proj[k].y);
+                    pd.is_matched = (p == track->matched_id);
                     hud.plates.push_back(pd);
                 }
             }
