@@ -29,7 +29,7 @@
   "aim_switch_slew_deg_s": 180.0,
   "aim_switch_thresh_deg": 25.0,
   "ekf_reset_every_n": 0,
-  "fire_angle_deg": 1.7,
+  "fire_angle_deg": 1.5,
   "shooter_auto_fire": 1,
   "shooter_first_tolerance_deg": 3.0,
   "shooter_second_tolerance_deg": 2.0,
