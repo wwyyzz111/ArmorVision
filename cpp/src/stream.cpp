@@ -188,6 +188,45 @@ void StreamServer::encode_loop() {
 
 // 在缩放后的图上画 HUD(编码线程里做, 不占主线程时间)。
 // snap 里的坐标是原图坐标, 这里统一乘 s 换算到缩放图。
+static void draw_refine_debug(cv::Mat& img, const HudSnapshot& snap) {
+    if (snap.refine_debug.empty()) return;
+    int n = (int)snap.refine_debug.size();
+    if (n > 3) n = 3;
+    const int tile = std::max(56, std::min(96, img.cols / 7));
+    const int label_h = 18;
+    const int gap = 5;
+    const int panel_w = n * tile + (n - 1) * gap + 2 * gap;
+    const int panel_h = tile + label_h + 2 * gap;
+    int x0 = 8;
+    int y0 = img.rows - panel_h - 8;
+    if (y0 < 0) y0 = 0;
+    cv::rectangle(img, cv::Rect(x0, y0, panel_w, panel_h), cv::Scalar(0, 0, 0), -1);
+    for (int i = 0; i < n; ++i) {
+        const auto& d = snap.refine_debug[i];
+        const int tx = x0 + gap + i * (tile + gap);
+        const int ty = y0 + gap + label_h;
+        if (!d.binary.empty()) {
+            const double sc = std::min((double)tile / d.binary.cols,
+                                       (double)tile / d.binary.rows);
+            const int w = std::max(1, (int)std::lround(d.binary.cols * sc));
+            const int h = std::max(1, (int)std::lround(d.binary.rows * sc));
+            cv::Mat small, bgr;
+            cv::resize(d.binary, small, cv::Size(w, h), 0, 0, cv::INTER_NEAREST);
+            cv::cvtColor(small, bgr, cv::COLOR_GRAY2BGR);
+            const int ox = tx + (tile - w) / 2;
+            const int oy = ty + (tile - h) / 2;
+            bgr.copyTo(img(cv::Rect(ox, oy, w, h)));
+            cv::rectangle(img, cv::Rect(ox - 1, oy - 1, w + 2, h + 2),
+                          d.accept ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 255, 255), 1);
+        } else {
+            cv::rectangle(img, cv::Rect(tx, ty, tile, tile), cv::Scalar(80, 80, 80), 1);
+        }
+        cv::putText(img, d.label, cv::Point(tx, y0 + gap + 13),
+                    cv::FONT_HERSHEY_SIMPLEX, 0.4,
+                    d.accept ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 255, 255), 1, cv::LINE_8);
+    }
+}
+
 static void draw_hud_on(cv::Mat& img, const HudSnapshot& snap, double s) {
     for (const auto& bx : snap.boxes) {
         cv::Point p0((int)(bx.box[0] * s), (int)(bx.box[1] * s));
@@ -235,6 +274,7 @@ static void draw_hud_on(cv::Mat& img, const HudSnapshot& snap, double s) {
                     cv::Scalar(255, 255, 255), (int)std::max(1.0, 1 * 0.444444 / s), cv::LINE_8);
         ybase += (int)(25 * 0.444444 / s);
     }
+    draw_refine_debug(img, snap);
 }
 
 std::vector<uchar> StreamServer::encode(const cv::Mat& bgr, const HudSnapshot* hud) {

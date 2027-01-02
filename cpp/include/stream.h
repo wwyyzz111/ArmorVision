@@ -33,6 +33,13 @@ struct HudSnapshot {
     bool    enabled = false;
     int     src_w = 0, src_h = 0;              // 原图尺寸(坐标换算用)
     std::vector<std::string> lines;            // 文本行(自上而下)
+
+    struct RefineDebug {
+        cv::Mat binary;            // selected binary ROI (CV_8UC1)
+        std::string label;         // method + OK/NO
+        bool accept = false;
+    };
+    std::vector<RefineDebug> refine_debug;
     struct BoxDraw {
         float box[4] = {0, 0, 0, 0};           // xyxy(原图坐标)
         cv::Point2f kp[4]{};                   // YOLO 角点(原图坐标)

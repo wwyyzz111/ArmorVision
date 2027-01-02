@@ -320,6 +320,7 @@ static void refine_impl(const cv::Mat& frame,
     info.area_ratio = best.area_ratio;
     info.shift_ratio = best.shift_ratio;
     info.accept = best.cost <= MAX_COST;
+    info.debug_binary = w.morph[best_slot].clone();
     if (!info.accept) {
         out = corners;
         return;
@@ -460,6 +461,7 @@ static bool refine_one_gpu(const cv::Mat& frame,
         info.area_ratio = best.area_ratio;
         info.shift_ratio = best.shift_ratio;
         info.accept = best.cost <= MAX_COST;
+        info.debug_binary = cv::Mat(rh, rw, CV_8UC1, out4.data() + best_slot * plane).clone();
         if (!info.accept) { out = corners; return true; }
         out.resize(4);
         for (int i = 0; i < 4; ++i)

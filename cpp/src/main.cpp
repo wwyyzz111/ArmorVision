@@ -1017,6 +1017,18 @@ int main(int argc, char** argv) {
                     bd.quad[k] = accepted ? refined_corners[i][k] : d.corners[k];
                 hud.boxes.push_back(bd);
             }
+            for (size_t i = 0; i < refine_infos.size(); ++i) {
+                const auto& ri = refine_infos[i];
+                if (ri.debug_binary.empty()) continue;
+                HudSnapshot::RefineDebug rd;
+                rd.binary = ri.debug_binary;
+                rd.accept = ri.accept;
+                char lab[64];
+                std::snprintf(lab, sizeof(lab), "%s %s", ri.method.c_str(),
+                              ri.accept ? "OK" : "NO");
+                rd.label = lab;
+                hud.refine_debug.push_back(rd);
+            }
             // 装甲板投影点(与之前 HUD 里画的一样)
             if (track) {
                 const Mat3& Rt = track->rotation_to_ref;
@@ -1077,6 +1089,7 @@ int main(int argc, char** argv) {
             std::snprintf(buf, sizeof(buf), "FPS %5.1f  refine %s  filter on  %s",
                           fps_value, cfg.refine_mode >= 1 ? "on" : "off", imu_status.c_str());
             hud.lines.emplace_back(buf);
+                        hud.lines.emplace_back("refine gate: cost<=0.70 area .25-2.5 shift<=.35");
             for (size_t i = 0; i < dets.size(); ++i) {
                 bool ok = (i < det_ok.size() && det_ok[i]);
                 const auto& d = dets[i];
@@ -1089,6 +1102,14 @@ int main(int argc, char** argv) {
                               i, d.box[0], d.box[1], d.box[2], d.box[3], cx, cy, cstat,
                               ok ? "yes" : "no");
                 hud.lines.emplace_back(buf);
+                if (i < refine_infos.size()) {
+                    const auto& ri = refine_infos[i];
+                    std::snprintf(buf, sizeof(buf),
+                                  "#%zu rf %s c=%.2f a=%.2f s=%.2f %s",
+                                  i, ri.method.c_str(), ri.cost, ri.area_ratio,
+                                  ri.shift_ratio, ri.accept ? "OK" : "NO");
+                    hud.lines.emplace_back(buf);
+                }
             }
             for (size_t i = 0; i < detections.size(); ++i) {
                 const Detection& dd = detections[i];
