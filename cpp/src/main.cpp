@@ -89,6 +89,7 @@ struct AppConfig {
     double aim_switch_slew_deg_s = 180.0;  // 切板时目标角限速(deg/s); 0=关闭切板平滑
     double aim_switch_thresh_deg = 25.0;   // 目标角相对平滑角突变超过该值(deg)判定为切板
     int    ekf_reset_every_n = 60;    // 每 N 帧主动 reset EKF(防慢变量 plate_dz/da 长期学歪); 0=关
+    double fire_angle_deg = FIRE_ANGLE_DEG;  // fire_decision 的 yaw/pitch 开火容差(度)
     // ShooterGate (Tongji sp_vision_25 Shooter) settings
     bool shooter_auto_fire = true;
     double shooter_first_tolerance_deg = 3.0;
@@ -298,6 +299,8 @@ int main(int argc, char** argv) {
             if (v > 0) cfg.shooter_second_tolerance_deg = v;
             v = json_get_number(pj, "shooter_judge_distance_m", -1);
             if (v > 0) cfg.shooter_judge_distance_m = v;
+            v = json_get_number(pj, "fire_angle_deg", -1);
+            if (v > 0) cfg.fire_angle_deg = v;
         }
     }
 
@@ -935,7 +938,8 @@ int main(int argc, char** argv) {
                 const bool target_fresh = obs_age < cfg.target_lost_s;
                 // 旧版开火裁决：目标新鲜 + 未在切板 + fire_decision；再经 8/6 帧防抖
                 bool should_fire = target_fresh && !switching &&
-                                   fire_decision(aim, yaw_delta, pitch_delta);
+                                   fire_decision(aim, yaw_delta, pitch_delta,
+                                                 cfg.fire_angle_deg);
                 bool fire = fire_arbiter.update(should_fire);
                 uint32_t ts_ms = static_cast<uint32_t>(
                     std::max(0.0, (timestamp - program_start) * 1000.0));

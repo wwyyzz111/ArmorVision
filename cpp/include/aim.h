@@ -64,6 +64,7 @@ private:
     double last_command_yaw_ = 0.0;
 };
 
-bool fire_decision(const Aim& aim, double yaw_delta, double pitch_delta);
+bool fire_decision(const Aim& aim, double yaw_delta, double pitch_delta,
+                   double fire_angle_deg = FIRE_ANGLE_DEG);
 
 } // namespace armor

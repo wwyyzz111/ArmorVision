@@ -193,11 +193,13 @@ bool ShooterGate::update(double gimbal_yaw, double command_yaw, double distance_
     return shoot;
 }
 
-bool fire_decision(const Aim& aim, double yaw_delta, double pitch_delta) {
+bool fire_decision(const Aim& aim, double yaw_delta, double pitch_delta,
+                   double fire_angle_deg) {
+    if (!(fire_angle_deg > 0.0)) return false;
     if (!aim.valid || !aim.trusted) return false;
     if (aim.distance_m < FIRE_DIST_MIN_M || aim.distance_m > FIRE_DIST_MAX_M) return false;
-    if (std::abs(yaw_delta * RAD2DEG) > FIRE_ANGLE_DEG) return false;
-    if (std::abs(pitch_delta * RAD2DEG) > FIRE_ANGLE_DEG) return false;
+    if (std::abs(yaw_delta * RAD2DEG) > fire_angle_deg) return false;
+    if (std::abs(pitch_delta * RAD2DEG) > fire_angle_deg) return false;
     return true;
 }
 
