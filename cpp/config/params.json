@@ -12,7 +12,7 @@
   "camera_fps": 120,
   "exposure_us": 11000,
   "gain_db": 14,
-  "refine_mode": 0,
+  "refine_mode": 1,
   "preprocess_gpu": 1,
   "refine_gpu": 0,
   "threads": 0,

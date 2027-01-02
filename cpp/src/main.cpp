@@ -891,7 +891,7 @@ int main(int argc, char** argv) {
             has_aim = true;
         }
         if (track && has_quat && imu_ok && imu.is_fresh(cfg.imu_fresh_max_age)) {
-            double yaw_delta, pitch_delta, fly_used = 0.0, range_used = 0.0;
+            double yaw_delta, pitch_delta, range_used = 0.0;
             const double frame_age = std::max(0.0, monotonic_seconds() - timestamp);
             if (angle_delta_from_imu_reference(aim_track, latest_quat, -1, yaw_delta, pitch_delta,
                                                cfg.bullet_v0_mps, cfg.gravity_mps2)) {
@@ -974,7 +974,7 @@ int main(int argc, char** argv) {
                                   "TX yaw %+6.2f pitch %+6.2f deg t=%ums fire=%d fly=%.0fms age=%.0fms rng=%.2fm obs=%.0fms",
                                   yaw_delta * 57.29577951308232,
                                   pitch_delta * 57.29577951308232,
-                                  ts_ms, fire ? 1 : 0, fly_used * 1000.0, frame_age * 1000.0,
+                                  ts_ms, fire ? 1 : 0, fly_time_s * 1000.0, frame_age * 1000.0,
                                   range_used, obs_age * 1000.0);
                     angle_tx_status = txbuf;
                 } else {
