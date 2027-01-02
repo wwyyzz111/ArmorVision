@@ -20,7 +20,7 @@
   "enable_hud": 1,
   "bullet_v0_mps": 18.01,
   "gravity_mps2": 9.81,
-  "latency_ms": 270,
+  "latency_ms": 310,
   "aim_lead_scale": 0.9,
   "drag_k": 0,
   "target_lost_s": 0.25,
