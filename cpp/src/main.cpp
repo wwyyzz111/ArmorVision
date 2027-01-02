@@ -374,7 +374,6 @@ int main(int argc, char** argv) {
 
     // 4. 跟踪器
     ArmorTracker tracker;
-    FireArbiter fire_arbiter;
     ShooterGate shooter_gate(cfg.shooter_first_tolerance_deg,
                             cfg.shooter_second_tolerance_deg,
                             cfg.shooter_judge_distance_m);
@@ -939,9 +938,9 @@ int main(int argc, char** argv) {
                 const bool shooter_ok = cfg.shooter_auto_fire &&
                     shooter_gate.update(shooter_current_yaw, shooter_command_yaw,
                                         aim.distance_m, aim.valid);
-                bool should_fire = target_fresh && !switching &&
-                                   fire_decision(aim, yaw_delta, pitch_delta) && shooter_ok;
-                bool fire = fire_arbiter.update(should_fire);
+                // ?? Shooter ??????? + ???? + aim valid?? 8/6 ??
+                bool should_fire = shooter_ok;
+                bool fire = should_fire;
                 uint32_t ts_ms = static_cast<uint32_t>(
                     std::max(0.0, (timestamp - program_start) * 1000.0));
                 double yaw_omega = 0.0, pitch_omega = 0.0;
