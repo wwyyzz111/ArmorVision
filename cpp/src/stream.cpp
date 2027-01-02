@@ -216,6 +216,15 @@ static void draw_refine_debug(cv::Mat& img, const HudSnapshot& snap) {
             const int ox = tx + (tile - w) / 2;
             const int oy = ty + (tile - h) / 2;
             bgr.copyTo(img(cv::Rect(ox, oy, w, h)));
+            cv::Point qpts[4];
+            for (int k = 0; k < 4; ++k) {
+                qpts[k] = cv::Point(
+                    ox + (int)std::lround(d.quad[k].x * (double)w / d.binary.cols),
+                    oy + (int)std::lround(d.quad[k].y * (double)h / d.binary.rows));
+            }
+            const cv::Point* qp[1] = {qpts};
+            int npt[1] = {4};
+            cv::polylines(img, qp, npt, 1, true, cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
             cv::rectangle(img, cv::Rect(ox - 1, oy - 1, w + 2, h + 2),
                           d.accept ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 255, 255), 1);
         } else {

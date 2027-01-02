@@ -1023,6 +1023,7 @@ int main(int argc, char** argv) {
                 HudSnapshot::RefineDebug rd;
                 rd.binary = ri.debug_binary;
                 rd.accept = ri.accept;
+                for (int k = 0; k < 4; ++k) rd.quad[k] = ri.debug_quad[k];
                 char lab[64];
                 std::snprintf(lab, sizeof(lab), "%s %s", ri.method.c_str(),
                               ri.accept ? "OK" : "NO");
@@ -1089,7 +1090,7 @@ int main(int argc, char** argv) {
             std::snprintf(buf, sizeof(buf), "FPS %5.1f  refine %s  filter on  %s",
                           fps_value, cfg.refine_mode >= 1 ? "on" : "off", imu_status.c_str());
             hud.lines.emplace_back(buf);
-                        hud.lines.emplace_back("refine gate: cost<=0.70 area .25-2.5 shift<=.35");
+                        hud.lines.emplace_back("refine gate: area 800-3000 cost<=.70 shift<=.35");
             for (size_t i = 0; i < dets.size(); ++i) {
                 bool ok = (i < det_ok.size() && det_ok[i]);
                 const auto& d = dets[i];

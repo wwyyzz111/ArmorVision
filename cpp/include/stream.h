@@ -38,6 +38,7 @@ struct HudSnapshot {
         cv::Mat binary;            // selected binary ROI (CV_8UC1)
         std::string label;         // method + OK/NO
         bool accept = false;
+        cv::Point2f quad[4]{};     // minAreaRect in binary ROI coords
     };
     std::vector<RefineDebug> refine_debug;
     struct BoxDraw {

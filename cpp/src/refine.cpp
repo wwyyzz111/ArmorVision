@@ -34,6 +34,8 @@ bool refine_gpu_enabled() { return g_refine_gpu.load(); }
 namespace {
 
 static constexpr double REFINE_UPSCALE = 4.0;
+static constexpr double REFINE_AREA_MIN_PX = 800.0;
+static constexpr double REFINE_AREA_MAX_PX = 3000.0;
 
 struct Candidate {
     bool valid = false;
@@ -199,7 +201,8 @@ static thread_local RefineWork t_work;
 static Candidate process_binary(const cv::Mat& binary_in,
                                 const std::array<cv::Point2f, 4>& reference,
                                 int lane = 0,
-                                double min_area = MIN_CONTOUR_AREA_PX) {
+                                double min_area = MIN_CONTOUR_AREA_PX,
+                                double max_area = 1e18) {
     RefineWork& w = t_work;
     cv::morphologyEx(binary_in, w.morph[lane], cv::MORPH_CLOSE, w.kernel);
     auto& contours = w.contours[lane];
@@ -213,6 +216,7 @@ static Candidate process_binary(const cv::Mat& binary_in,
         if (c.size() < 4) continue;
         const double a = cv::contourArea(c, false);
         if (a < min_area) continue;
+        if (a > max_area) continue;
         if (a > top_area[2]) {
             int pos = 2;
             while (pos > 0 && a > top_area[pos - 1]) --pos;
@@ -297,7 +301,8 @@ static void refine_impl(const cv::Mat& frame,
     for (int i = 0; i < 4; ++i)
         reference[i] = cv::Point2f((corners[i].x - x0) * REFINE_UPSCALE,
                                    (corners[i].y - y0) * REFINE_UPSCALE);
-    const double min_area = MIN_CONTOUR_AREA_PX * REFINE_UPSCALE * REFINE_UPSCALE;
+    const double min_area = REFINE_AREA_MIN_PX;
+    const double max_area = REFINE_AREA_MAX_PX;
 
     const int side = std::min(w.gray.rows, w.gray.cols) / 4;
     const int block = std::min(51, std::max(11, side)) | 1;
@@ -307,17 +312,17 @@ static void refine_impl(const cv::Mat& frame,
     Candidate cands[4];
 
     adaptive_binary(w.gray, block, -6.0, w.bin[0], w.aw);
-    cands[0] = process_binary(w.bin[0], reference, 0, min_area);
+    cands[0] = process_binary(w.bin[0], reference, 0, min_area, max_area);
 
     cv::threshold(w.gray, w.bin[1], st.otsu, 255, cv::THRESH_BINARY_INV);
-    cands[1] = process_binary(w.bin[1], reference, 1, min_area);
+    cands[1] = process_binary(w.bin[1], reference, 1, min_area, max_area);
 
     cv::threshold(w.gray, w.bin[2], st.otsu, 255, cv::THRESH_BINARY);
-    cands[2] = process_binary(w.bin[2], reference, 2, min_area);
+    cands[2] = process_binary(w.bin[2], reference, 2, min_area, max_area);
 
     cv::Canny(w.gray, w.edges, 40, 120);
     cv::dilate(w.edges, w.dil, w.kernel);
-    cands[3] = process_binary(w.dil, reference, 3, min_area);
+    cands[3] = process_binary(w.dil, reference, 3, min_area, max_area);
 
     int best_slot = -1;
     Candidate best = pick_best(cands, best_slot);
@@ -332,6 +337,7 @@ static void refine_impl(const cv::Mat& frame,
     info.shift_ratio = best.shift_ratio;
     info.accept = best.cost <= MAX_COST;
     info.debug_binary = w.morph[best_slot].clone();
+    for (int i = 0; i < 4; ++i) info.debug_quad[i] = best.quad[i];
     if (!info.accept) {
         out = corners;
         return;
@@ -473,6 +479,7 @@ static bool refine_one_gpu(const cv::Mat& frame,
         info.shift_ratio = best.shift_ratio;
         info.accept = best.cost <= MAX_COST;
         info.debug_binary = cv::Mat(rh, rw, CV_8UC1, out4.data() + best_slot * plane).clone();
+        for (int i = 0; i < 4; ++i) info.debug_quad[i] = best.quad[i];
         if (!info.accept) { out = corners; return true; }
         out.resize(4);
         for (int i = 0; i < 4; ++i)

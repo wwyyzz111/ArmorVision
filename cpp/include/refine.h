@@ -17,6 +17,7 @@ struct RefineInfo {
     double shift_ratio = 0.0;
     bool accept = false;
     cv::Mat debug_binary;   // selected binary ROI for HUD inspection
+    std::array<cv::Point2f, 4> debug_quad{};  // selected minAreaRect in upscaled ROI coords
 };
 
 // 用检测框外扩出 ROI, 找数字的最小外接矩形; 找不到合格的返回原角点。
