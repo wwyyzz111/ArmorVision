@@ -374,6 +374,7 @@ int main(int argc, char** argv) {
 
     // 4. 跟踪器
     ArmorTracker tracker;
+    FireArbiter fire_arbiter;
     ShooterGate shooter_gate(cfg.shooter_first_tolerance_deg,
                             cfg.shooter_second_tolerance_deg,
                             cfg.shooter_judge_distance_m);
@@ -932,15 +933,10 @@ int main(int argc, char** argv) {
                 range_used = aim_for_hud.distance_m;
                 const double obs_age = std::max(0.0, timestamp - tracker.last_measurement_time());
                 const bool target_fresh = obs_age < cfg.target_lost_s;
-                double shooter_current_yaw = 0.0, shooter_current_pitch = 0.0;
-                imu_forward_angles(latest_quat, shooter_current_yaw, shooter_current_pitch);
-                const double shooter_command_yaw = wrap_angle(shooter_current_yaw + yaw_delta);
-                const bool shooter_ok = cfg.shooter_auto_fire &&
-                    shooter_gate.update(shooter_current_yaw, shooter_command_yaw,
-                                        aim.distance_m, aim.valid);
-                // ?? Shooter ??????? + ???? + aim valid?? 8/6 ??
-                bool should_fire = shooter_ok;
-                bool fire = should_fire;
+                // 旧版开火裁决：目标新鲜 + 未在切板 + fire_decision；再经 8/6 帧防抖
+                bool should_fire = target_fresh && !switching &&
+                                   fire_decision(aim, yaw_delta, pitch_delta);
+                bool fire = fire_arbiter.update(should_fire);
                 uint32_t ts_ms = static_cast<uint32_t>(
                     std::max(0.0, (timestamp - program_start) * 1000.0));
                 double yaw_omega = 0.0, pitch_omega = 0.0;
