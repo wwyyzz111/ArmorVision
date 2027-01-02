@@ -190,49 +190,55 @@ void StreamServer::encode_loop() {
 // snap 里的坐标是原图坐标, 这里统一乘 s 换算到缩放图。
 static void draw_refine_debug(cv::Mat& img, const HudSnapshot& snap) {
     if (snap.refine_debug.empty()) return;
-    int n = (int)snap.refine_debug.size();
-    if (n > 3) n = 3;
-    const int tile = std::max(56, std::min(96, img.cols / 7));
-    const int label_h = 18;
-    const int gap = 5;
-    const int panel_w = n * tile + (n - 1) * gap + 2 * gap;
-    const int panel_h = tile + label_h + 2 * gap;
+    const int rows = std::min((int)snap.refine_debug.size(), 3);
+    const int cols = 5;
+    const int tile = std::max(48, std::min(64, img.cols / 10));
+    const int label_h = 14;
+    const int gap = 4;
+    const int panel_w = cols * tile + (cols - 1) * gap + 2 * gap;
+    const int panel_h = rows * (tile + label_h) + (rows - 1) * gap + 2 * gap;
     int x0 = 8;
     int y0 = img.rows - panel_h - 8;
     if (y0 < 0) y0 = 0;
     cv::rectangle(img, cv::Rect(x0, y0, panel_w, panel_h), cv::Scalar(0, 0, 0), -1);
-    for (int i = 0; i < n; ++i) {
-        const auto& d = snap.refine_debug[i];
-        const int tx = x0 + gap + i * (tile + gap);
-        const int ty = y0 + gap + label_h;
-        if (!d.binary.empty()) {
-            const double sc = std::min((double)tile / d.binary.cols,
-                                       (double)tile / d.binary.rows);
-            const int w = std::max(1, (int)std::lround(d.binary.cols * sc));
-            const int h = std::max(1, (int)std::lround(d.binary.rows * sc));
-            cv::Mat small, bgr;
-            cv::resize(d.binary, small, cv::Size(w, h), 0, 0, cv::INTER_NEAREST);
-            cv::cvtColor(small, bgr, cv::COLOR_GRAY2BGR);
-            const int ox = tx + (tile - w) / 2;
-            const int oy = ty + (tile - h) / 2;
-            bgr.copyTo(img(cv::Rect(ox, oy, w, h)));
-            cv::Point qpts[4];
-            for (int k = 0; k < 4; ++k) {
-                qpts[k] = cv::Point(
-                    ox + (int)std::lround(d.quad[k].x * (double)w / d.binary.cols),
-                    oy + (int)std::lround(d.quad[k].y * (double)h / d.binary.rows));
+    for (int r = 0; r < rows; ++r) {
+        const auto& rd = snap.refine_debug[r];
+        for (int c = 0; c < cols; ++c) {
+            if (c >= (int)rd.candidates.size()) continue;
+            const auto& d = rd.candidates[c];
+            const int tx = x0 + gap + c * (tile + gap);
+            const int ty = y0 + gap + r * (tile + label_h + gap) + label_h;
+            int w = tile, h = tile, ox = tx, oy = ty;
+            if (!d.binary.empty()) {
+                const double sc = std::min((double)tile / d.binary.cols,
+                                           (double)tile / d.binary.rows);
+                w = std::max(1, (int)std::lround(d.binary.cols * sc));
+                h = std::max(1, (int)std::lround(d.binary.rows * sc));
+                cv::Mat small, bgr;
+                cv::resize(d.binary, small, cv::Size(w, h), 0, 0, cv::INTER_NEAREST);
+                cv::cvtColor(small, bgr, cv::COLOR_GRAY2BGR);
+                ox = tx + (tile - w) / 2;
+                oy = ty + (tile - h) / 2;
+                bgr.copyTo(img(cv::Rect(ox, oy, w, h)));
+                if (d.selected && d.has_quad) {
+                    cv::Point qp[4];
+                    for (int k = 0; k < 4; ++k) {
+                        qp[k] = cv::Point(
+                            ox + (int)std::lround(d.quad[k].x * (double)w / d.binary.cols),
+                            oy + (int)std::lround(d.quad[k].y * (double)h / d.binary.rows));
+                    }
+                    const cv::Point* qpp[1] = {qp};
+                    int npt[1] = {4};
+                    cv::polylines(img, qpp, npt, 1, true, cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
+                }
             }
-            const cv::Point* qp[1] = {qpts};
-            int npt[1] = {4};
-            cv::polylines(img, qp, npt, 1, true, cv::Scalar(0, 0, 255), 2, cv::LINE_AA);
             cv::rectangle(img, cv::Rect(ox - 1, oy - 1, w + 2, h + 2),
-                          d.accept ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 255, 255), 1);
-        } else {
-            cv::rectangle(img, cv::Rect(tx, ty, tile, tile), cv::Scalar(80, 80, 80), 1);
+                          d.selected ? cv::Scalar(0, 255, 255) : cv::Scalar(80, 80, 80), 1);
+            cv::putText(img, d.label, cv::Point(tx, ty - 3),
+                        cv::FONT_HERSHEY_SIMPLEX, 0.28,
+                        d.selected ? cv::Scalar(0, 255, 255) : cv::Scalar(220, 220, 220),
+                        1, cv::LINE_8);
         }
-        cv::putText(img, d.label, cv::Point(tx, y0 + gap + 13),
-                    cv::FONT_HERSHEY_SIMPLEX, 0.4,
-                    d.accept ? cv::Scalar(0, 255, 0) : cv::Scalar(0, 255, 255), 1, cv::LINE_8);
     }
 }
 

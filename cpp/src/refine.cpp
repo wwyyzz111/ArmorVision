@@ -34,8 +34,6 @@ bool refine_gpu_enabled() { return g_refine_gpu.load(); }
 namespace {
 
 static constexpr double REFINE_UPSCALE = 4.0;
-static constexpr double REFINE_AREA_MIN_PX = 800.0;
-static constexpr double REFINE_AREA_MAX_PX = 3000.0;
 
 struct Candidate {
     bool valid = false;
@@ -301,8 +299,8 @@ static void refine_impl(const cv::Mat& frame,
     for (int i = 0; i < 4; ++i)
         reference[i] = cv::Point2f((corners[i].x - x0) * REFINE_UPSCALE,
                                    (corners[i].y - y0) * REFINE_UPSCALE);
-    const double min_area = REFINE_AREA_MIN_PX;
-    const double max_area = REFINE_AREA_MAX_PX;
+    const double min_area = MIN_CONTOUR_AREA_PX * REFINE_UPSCALE * REFINE_UPSCALE;
+    const double max_area = 1e18;
 
     const int side = std::min(w.gray.rows, w.gray.cols) / 4;
     const int block = std::min(51, std::max(11, side)) | 1;
@@ -322,7 +320,16 @@ static void refine_impl(const cv::Mat& frame,
 
     cv::Canny(w.gray, w.edges, 40, 120);
     cv::dilate(w.edges, w.dil, w.kernel);
-    cands[3] = process_binary(w.dil, reference, 3, min_area, max_area);
+    for (int lane = 0; lane < 4; ++lane) {
+        info.debug_binaries[lane] = w.morph[lane].clone();
+        if (cands[lane].valid) {
+            info.debug_quads[lane] = cands[lane].quad;
+            info.debug_quad_valid[lane] = true;
+            const auto& q = cands[lane].quad;
+            info.debug_rect_w[lane] = std::hypot(q[1].x - q[0].x, q[1].y - q[0].y);
+            info.debug_rect_h[lane] = std::hypot(q[2].x - q[1].x, q[2].y - q[1].y);
+        }
+    }
 
     int best_slot = -1;
     Candidate best = pick_best(cands, best_slot);

@@ -1019,15 +1019,44 @@ int main(int argc, char** argv) {
             }
             for (size_t i = 0; i < refine_infos.size(); ++i) {
                 const auto& ri = refine_infos[i];
-                if (ri.debug_binary.empty()) continue;
+                if (ri.debug_binary.empty() && ri.debug_binaries[0].empty()) continue;
                 HudSnapshot::RefineDebug rd;
-                rd.binary = ri.debug_binary;
-                rd.accept = ri.accept;
-                for (int k = 0; k < 4; ++k) rd.quad[k] = ri.debug_quad[k];
-                char lab[64];
-                std::snprintf(lab, sizeof(lab), "%s %s", ri.method.c_str(),
-                              ri.accept ? "OK" : "NO");
-                rd.label = lab;
+                static const int order[4] = {2, 0, 1, 3};  // otsu, adaptive, otsu_inv, canny
+                static const char* names[4] = {"adaptive", "otsu_inv", "otsu", "canny"};
+                for (int k = 0; k < 4; ++k) {
+                    const int lane = order[k];
+                    HudSnapshot::RefineCandidateDraw cd;
+                    cd.binary = ri.debug_binaries[lane];
+                    if (ri.debug_quad_valid[lane]) {
+                        cd.has_quad = true;
+                        for (int q = 0; q < 4; ++q) cd.quad[q] = ri.debug_quads[lane][q];
+                    }
+                    char lab[64];
+                    if (ri.debug_quad_valid[lane]) {
+                        std::snprintf(lab, sizeof(lab), "%s %.0fx%.0f", names[lane],
+                                      ri.debug_rect_w[lane], ri.debug_rect_h[lane]);
+                    } else {
+                        std::snprintf(lab, sizeof(lab), "%s --", names[lane]);
+                    }
+                    cd.label = lab;
+                    rd.candidates.push_back(cd);
+                }
+                HudSnapshot::RefineCandidateDraw sel;
+                sel.binary = ri.debug_binary;
+                sel.selected = true;
+                if (!ri.debug_binary.empty()) {
+                    sel.has_quad = true;
+                    double sw = 0.0, sh = 0.0;
+                    for (int q = 0; q < 4; ++q) sel.quad[q] = ri.debug_quad[q];
+                    sw = std::hypot(sel.quad[1].x - sel.quad[0].x, sel.quad[1].y - sel.quad[0].y);
+                    sh = std::hypot(sel.quad[2].x - sel.quad[1].x, sel.quad[2].y - sel.quad[1].y);
+                    char lab[64];
+                    std::snprintf(lab, sizeof(lab), "SEL %s %.0fx%.0f", ri.method.c_str(), sw, sh);
+                    sel.label = lab;
+                } else {
+                    sel.label = "SEL none";
+                }
+                rd.candidates.push_back(sel);
                 hud.refine_debug.push_back(rd);
             }
             // 装甲板投影点(与之前 HUD 里画的一样)
@@ -1090,7 +1119,7 @@ int main(int argc, char** argv) {
             std::snprintf(buf, sizeof(buf), "FPS %5.1f  refine %s  filter on  %s",
                           fps_value, cfg.refine_mode >= 1 ? "on" : "off", imu_status.c_str());
             hud.lines.emplace_back(buf);
-                        hud.lines.emplace_back("refine gate: area 800-3000 cost<=.70 shift<=.35");
+                        hud.lines.emplace_back("refine gate: cost<=0.70 area .25-2.5 shift<=.35");
             for (size_t i = 0; i < dets.size(); ++i) {
                 bool ok = (i < det_ok.size() && det_ok[i]);
                 const auto& d = dets[i];

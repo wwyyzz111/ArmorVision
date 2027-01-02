@@ -34,11 +34,15 @@ struct HudSnapshot {
     int     src_w = 0, src_h = 0;              // 原图尺寸(坐标换算用)
     std::vector<std::string> lines;            // 文本行(自上而下)
 
+    struct RefineCandidateDraw {
+        cv::Mat binary;                 // candidate binary ROI
+        std::string label;              // method + WxH or selected
+        cv::Point2f quad[4]{};          // minAreaRect in binary ROI coords
+        bool has_quad = false;
+        bool selected = false;
+    };
     struct RefineDebug {
-        cv::Mat binary;            // selected binary ROI (CV_8UC1)
-        std::string label;         // method + OK/NO
-        bool accept = false;
-        cv::Point2f quad[4]{};     // minAreaRect in binary ROI coords
+        std::vector<RefineCandidateDraw> candidates; // 4 methods + selected
     };
     std::vector<RefineDebug> refine_debug;
     struct BoxDraw {
