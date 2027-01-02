@@ -50,6 +50,20 @@ private:
 };
 
 // 逐帧判断是否满足开火条件
+// ShooterGate (ported from Tongji sp_vision_25 Shooter): command stability + gimbal follow.
+class ShooterGate {
+public:
+    ShooterGate(double first_tolerance_deg, double second_tolerance_deg, double judge_distance_m);
+    bool update(double gimbal_yaw, double command_yaw, double distance_m, bool aim_valid);
+    void reset();
+private:
+    double first_tolerance_;
+    double second_tolerance_;
+    double judge_distance_m_;
+    bool last_valid_ = false;
+    double last_command_yaw_ = 0.0;
+};
+
 bool fire_decision(const Aim& aim, double yaw_delta, double pitch_delta);
 
 } // namespace armor
