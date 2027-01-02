@@ -51,7 +51,7 @@ inline std::string DETECTION_MODEL = "best.engine";
 // ============================================================================
 // ③ 角点细化参数
 // ============================================================================
-constexpr double ROI_MARGIN_RATIO   = 0.35;
+constexpr double ROI_MARGIN_RATIO   = 0.25;
 constexpr int    ROI_MARGIN_MIN_PX  = 10;
 constexpr int    ROI_MARGIN_MAX_PX  = 80;
 constexpr int    MIN_ROI_SIDE_PX    = 24;

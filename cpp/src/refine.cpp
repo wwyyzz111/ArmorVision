@@ -33,6 +33,8 @@ bool refine_set_gpu_enabled(bool enable) { g_refine_gpu.store(enable); return en
 bool refine_gpu_enabled() { return g_refine_gpu.load(); }
 namespace {
 
+static constexpr double REFINE_UPSCALE = 4.0;
+
 struct Candidate {
     bool valid = false;
     double cost = 0.0;
@@ -281,12 +283,21 @@ static void refine_impl(const cv::Mat& frame,
     }
 
     RefineWork& w = t_work;
-    bgr2gray_roi(frame(cv::Rect(x0, y0, x1 - x0, y1 - y0)), w.gray);
+    const cv::Mat roi_bgr = frame(cv::Rect(x0, y0, x1 - x0, y1 - y0));
+    cv::Mat roi_up;
+    cv::resize(roi_bgr, roi_up, cv::Size(), REFINE_UPSCALE, REFINE_UPSCALE,
+               cv::INTER_CUBIC);
+    bgr2gray_roi(roi_up, w.gray);
+    static thread_local cv::Ptr<cv::CLAHE> clahe =
+        cv::createCLAHE(2.0, cv::Size(8, 8));
+    clahe->apply(w.gray, w.gray);
+    cv::medianBlur(w.gray, w.gray, 3);
 
     std::array<cv::Point2f, 4> reference;
     for (int i = 0; i < 4; ++i)
-        reference[i] = cv::Point2f(corners[i].x - x0, corners[i].y - y0);
-    const double min_area = MIN_CONTOUR_AREA_PX;
+        reference[i] = cv::Point2f((corners[i].x - x0) * REFINE_UPSCALE,
+                                   (corners[i].y - y0) * REFINE_UPSCALE);
+    const double min_area = MIN_CONTOUR_AREA_PX * REFINE_UPSCALE * REFINE_UPSCALE;
 
     const int side = std::min(w.gray.rows, w.gray.cols) / 4;
     const int block = std::min(51, std::max(11, side)) | 1;
@@ -328,8 +339,8 @@ static void refine_impl(const cv::Mat& frame,
 
     out.resize(4);
     for (int i = 0; i < 4; ++i)
-        out[i] = cv::Point2f(best.quad[i].x + x0,
-                             best.quad[i].y + y0);
+        out[i] = cv::Point2f(best.quad[i].x / REFINE_UPSCALE + x0,
+                             best.quad[i].y / REFINE_UPSCALE + y0);
     order_corners(out);
 }
 
