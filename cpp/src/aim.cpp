@@ -167,32 +167,6 @@ void FireArbiter::reset() {
     state_ = false;
 }
 
-ShooterGate::ShooterGate(double first_tolerance_deg, double second_tolerance_deg,
-                           double judge_distance_m)
-    : first_tolerance_(first_tolerance_deg / 57.29577951308232),
-      second_tolerance_(second_tolerance_deg / 57.29577951308232),
-      judge_distance_m_(judge_distance_m) {}
-
-void ShooterGate::reset() {
-    last_valid_ = false;
-    last_command_yaw_ = 0.0;
-}
-
-bool ShooterGate::update(double gimbal_yaw, double command_yaw, double distance_m,
-                         bool aim_valid) {
-    const double tolerance = distance_m > judge_distance_m_ ? second_tolerance_ : first_tolerance_;
-    const bool command_stable =
-        last_valid_ &&
-        std::abs(wrap_angle(last_command_yaw_ - command_yaw)) < tolerance * 2.0;
-    const bool gimbal_followed =
-        last_valid_ &&
-        std::abs(wrap_angle(gimbal_yaw - last_command_yaw_)) < tolerance;
-    const bool shoot = aim_valid && command_stable && gimbal_followed;
-    last_command_yaw_ = command_yaw;
-    last_valid_ = true;
-    return shoot;
-}
-
 bool fire_decision(const Aim& aim, double yaw_delta, double pitch_delta) {
     if (!aim.valid || !aim.trusted) return false;
     if (aim.distance_m < FIRE_DIST_MIN_M || aim.distance_m > FIRE_DIST_MAX_M) return false;
